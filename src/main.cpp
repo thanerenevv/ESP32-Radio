@@ -3,10 +3,10 @@
 #include <Wire.h>
 #include <RF24.h>
 #include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
 #include <Preferences.h>
 #include <driver/i2s.h>
 #include <esp_adc_cal.h>
+#include <esp_sleep.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -14,19 +14,43 @@
 #include <atomic>
 #include <cstring>
 #include "config.h"
+#include "adpcm.h"
 #include "crypto.h"
+#include "packet.h"
 
-// ---- Over-the-air packet types (kept out of config.h to avoid macro clashes) ----
-static constexpr uint8_t  PKT_AUDIO    = 0x01;
-static constexpr uint8_t  PKT_END      = 0x02;
-static constexpr uint8_t  PKT_KEYFRAME = 0x03;
+#if OLED_DRIVER_SH1106
+  #include <Adafruit_SH110X.h>
+  typedef Adafruit_SH1106G OledDisplay;
+  #define OLED_WHITE SH110X_WHITE
+  #define OLED_BLACK SH110X_BLACK
+#else
+  #include <Adafruit_SSD1306.h>
+  typedef Adafruit_SSD1306 OledDisplay;
+  #define OLED_WHITE SSD1306_WHITE
+  #define OLED_BLACK SSD1306_BLACK
+#endif
 
-static constexpr uint8_t  KEYFRAME_INTERVAL   = 16;
+// ---- Compile-time consistency between config.h and the wire format ----
+static_assert(NRF_PAYLOAD_SIZE == PACKET_SIZE, "NRF_PAYLOAD_SIZE must match the packet layout");
+static_assert(ADPCM_BYTES_PER_PKT == PACKET_DATA_MAX, "ADPCM_BYTES_PER_PKT must match payload");
+static_assert(ADPCM_SAMPLES_PER_PKT == ADPCM_BYTES_PER_PKT * 2, "samples must be 2x bytes");
+static_assert(MIC_CAPTURE_SAMPLES % ADPCM_SAMPLES_PER_PKT == 0, "capture must be whole packets");
+
+// Packets are authenticated in both modes; with RADIO_ENCRYPTION 0 the payload is
+// sent in clear and the tag uses a fixed public key (corruption check only).
+static const uint8_t OPEN_KEY[32] = {0};
+#define LINK_KEY (RADIO_ENCRYPTION ? RADIO_KEY : OPEN_KEY)
+
 static constexpr uint8_t  MIN_PLAYBACK_FRAMES = 4;
 static constexpr uint8_t  MAX_PLAYBACK_FRAMES = 12;
-static constexpr uint32_t JB_GROW_THRESH_MS   = 80;
 static constexpr uint32_t JB_SHRINK_THRESH_MS = 400;
 static constexpr uint8_t  SIDETONE_SHIFT       = 3;
+static constexpr uint32_t MAX_CONCEAL_FRAMES   = 8;    // lost packets concealed per gap
+static constexpr int32_t  MAX_SEQ_JUMP         = 64;   // larger counter jumps = a new talker/stream
+
+// Pre-/de-emphasis pair: y[n] = x[n] - k*x[n-1]  and its exact inverse
+// y[n] = x[n] + k*y[n-1], with k = EMPH_NUM/16.
+static constexpr int32_t  EMPH_NUM = 8;
 
 static constexpr uint32_t BAT_LOW_MV       = 3400;
 static constexpr uint32_t BAT_CRITICAL_MV  = 3200;
@@ -35,119 +59,17 @@ static constexpr uint32_t DISPLAY_OFF_MS   = 30000;
 static constexpr uint32_t LONGPRESS_MS     = 600;
 static constexpr uint32_t REPEAT_MS        = 120;
 
-static constexpr uint8_t  APP_CRC_POLY = 0x97;
-
 // Persist the TX nonce counter to NVS every this many packets so a reboot never
 // reuses keystream (stream-cipher nonce reuse leaks plaintext). On boot we jump
 // the counter forward by one stride to skip any window that wasn't persisted.
+// Different units can't collide because the unit ID is part of the nonce.
 static constexpr uint32_t NONCE_PERSIST_STRIDE = 32768;
 static constexpr uint32_t SETTINGS_SAVE_DELAY_MS = 3000;
-
-static const int16_t ADPCM_STEP_TABLE[89] = {
-    7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,
-    66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,
-    371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,
-    1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
-    5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,
-    18500,20350,22385,24623,27086,29794,32767
-};
-
-static const int8_t ADPCM_INDEX_TABLE[16] = {
-    -1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8
-};
 
 // 1 kHz sine wave sampled at 8000 Hz (8 samples/period, amplitude ~16000)
 static const int16_t TONE_1KHZ_TABLE[8] = {
     0, 11314, 16000, 11314, 0, -11314, -16000, -11314
 };
-
-struct AdpcmState { int16_t pred; int8_t idx; };
-
-static uint8_t adpcm_encode_sample(int16_t sample, AdpcmState &s) {
-    int16_t step  = ADPCM_STEP_TABLE[s.idx];
-    int32_t diff  = (int32_t)sample - s.pred;
-    uint8_t code  = 0;
-    if (diff < 0) { code = 8; diff = -diff; }
-    if (diff >= step)        { code |= 4; diff -= step; }
-    if (diff >= (step >> 1)) { code |= 2; diff -= (step >> 1); }
-    if (diff >= (step >> 2)) { code |= 1; }
-    int32_t diffq = step >> 3;
-    if (code & 4) diffq += step;
-    if (code & 2) diffq += step >> 1;
-    if (code & 1) diffq += step >> 2;
-    int32_t np = s.pred + ((code & 8) ? -diffq : diffq);
-    s.pred = (int16_t)((np > 32767) ? 32767 : (np < -32768) ? -32768 : np);
-    int8_t ni = s.idx + ADPCM_INDEX_TABLE[code & 0x7];
-    s.idx = (ni < 0) ? 0 : (ni > 88) ? 88 : ni;
-    return code & 0xF;
-}
-
-static int16_t adpcm_decode_sample(uint8_t code, AdpcmState &s) {
-    int16_t step  = ADPCM_STEP_TABLE[s.idx];
-    int32_t diffq = step >> 3;
-    if (code & 4) diffq += step;
-    if (code & 2) diffq += step >> 1;
-    if (code & 1) diffq += step >> 2;
-    int32_t np = s.pred + ((code & 8) ? -diffq : diffq);
-    s.pred = (int16_t)((np > 32767) ? 32767 : (np < -32768) ? -32768 : np);
-    int8_t ni = s.idx + ADPCM_INDEX_TABLE[code & 0x7];
-    s.idx = (ni < 0) ? 0 : (ni > 88) ? 88 : ni;
-    return s.pred;
-}
-
-static void adpcm_encode_block(const int16_t *in, uint8_t *out, uint16_t samples, AdpcmState &s) {
-    uint16_t pairs = samples >> 1;
-    for (uint16_t i = 0; i < pairs; i++) {
-        uint8_t lo = adpcm_encode_sample(in[i*2],   s);
-        uint8_t hi = adpcm_encode_sample(in[i*2+1], s);
-        out[i] = lo | (hi << 4);
-    }
-    if (samples & 1) out[pairs] = adpcm_encode_sample(in[samples-1], s);
-}
-
-static void adpcm_decode_block(const uint8_t *in, int16_t *out, uint16_t nibbles, AdpcmState &s) {
-    uint16_t bytes = nibbles >> 1;
-    for (uint16_t i = 0; i < bytes; i++) {
-        out[i*2]   = adpcm_decode_sample(in[i] & 0xF, s);
-        out[i*2+1] = adpcm_decode_sample(in[i] >> 4,  s);
-    }
-    if (nibbles & 1) out[nibbles-1] = adpcm_decode_sample(in[bytes] & 0xF, s);
-}
-
-static void adpcm_conceal_block(int16_t *out, uint16_t count, AdpcmState &s, uint8_t decayShift) {
-    for (uint16_t i = 0; i < count; i++) {
-        s.pred = (int16_t)(((int32_t)s.pred * (32 - decayShift)) >> 5);
-        out[i] = s.pred;
-    }
-}
-
-static uint8_t crc8(const uint8_t *data, uint8_t len) {
-    uint8_t crc = 0xFF;
-    for (uint8_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (uint8_t j = 0; j < 8; j++)
-            crc = (crc & 0x80) ? ((crc << 1) ^ APP_CRC_POLY) : (crc << 1);
-    }
-    return crc;
-}
-
-// Wire format — 11-byte header + 21 data bytes. nonce is a clear, monotonic
-// per-packet counter used both as the ChaCha20 nonce and for diagnostics.
-struct __attribute__((packed)) Packet {
-    uint8_t  type;
-    uint8_t  seq;
-    uint32_t nonce;
-    int16_t  adpcmPred;
-    int8_t   adpcmIdx;
-    uint8_t  dataLen;
-    uint8_t  appCrc;
-    uint8_t  data[NRF_PAYLOAD_SIZE - 11];
-};
-static_assert(sizeof(Packet) == NRF_PAYLOAD_SIZE, "Packet size mismatch");
-static constexpr uint8_t MAX_DATA_LEN = NRF_PAYLOAD_SIZE - 11;
-static_assert(MAX_DATA_LEN == ADPCM_BYTES_PER_PKT, "ADPCM_BYTES_PER_PKT must match payload");
-static_assert(ADPCM_SAMPLES_PER_PKT == ADPCM_BYTES_PER_PKT * 2, "samples must be 2x bytes");
-static_assert(MIC_CAPTURE_SAMPLES % ADPCM_SAMPLES_PER_PKT == 0, "capture must be whole packets");
 
 struct TxPacket { uint8_t raw[NRF_PAYLOAD_SIZE]; };
 
@@ -166,7 +88,7 @@ static QueueHandle_t     sidetoneQueue;
 static SemaphoreHandle_t radioMutex;
 
 static RF24             radio(NRF_CE_PIN, NRF_CSN_PIN);
-static Adafruit_SSD1306  display(128, 64, &Wire, -1);
+static OledDisplay      display(128, 64, &Wire, -1);
 static esp_adc_cal_characteristics_t adcChars;
 static Preferences      prefs;
 
@@ -183,9 +105,12 @@ static std::atomic<bool>     gDisplayDirty{true};
 
 static std::atomic<uint32_t> gPktsReceived{0};
 static std::atomic<uint32_t> gPktsLost{0};
+static std::atomic<uint32_t> gPktsRejected{0};   // failed authentication (wrong key/channel, noise, tampering)
 static std::atomic<uint32_t> gPktsInWindow{0};
 static std::atomic<uint32_t> gLostInWindow{0};
+static std::atomic<uint32_t> gStrongInWindow{0}; // packets received with the nRF24 RPD flag (> -64 dBm)
 static std::atomic<uint32_t> gTxNonce{0};
+static uint16_t              gUnitId = 0;        // set once in setup() before the tasks start
 
 static float    gBatVoltage  = 0.0f;
 static uint32_t gBatMv       = 0;
@@ -193,7 +118,6 @@ static uint8_t  gBatPct      = 0;
 static bool     gBatWarning  = false;
 static bool     gBatCritical = false;
 static uint8_t  gSignalBars  = 0;
-static std::atomic<int8_t> gRssiLast{-127};
 static uint32_t gSignalWindowStart = 0;
 
 // audio level meter (bottom-left, 4 bars). Audio tasks publish a peak amplitude;
@@ -202,33 +126,44 @@ static std::atomic<uint16_t> gAudioPeak{0};
 static uint16_t gAudioMeterEnv = 0;
 static uint8_t  gAudioBars     = 0;
 
-static uint8_t gTxSeq        = 0;
-static uint8_t gRxLastSeq    = 0xFF;
-static uint8_t gTxPktCounter = 0;
-
-// audio pipeline state — all reset together on channel switch and TX/RX transitions
-static AdpcmState gLastDecodeState = {0, 0};
-static bool       gRxFirstPacket   = true;
+// ---- Audio pipeline state: every variable has exactly ONE owning task --------
+// TX chain — owned by task_capture. radio_set_tx() only raises gTxFirstFrame; the
+// capture task resets its own state when it sees it.
+static std::atomic<bool> gTxFirstFrame{true};
 static int32_t    gHpZ1 = 0, gHpZ2 = 0;
 static int32_t    gLpZ  = 0;
-static int32_t    gDeempZ  = 0;
 static int32_t    gPreempZ = 0;
 static int32_t    gEqZ1 = 0, gEqZ2 = 0;
 static int32_t    gLimEnv = 0;
-static bool       gTxFirstFrame = true;   // re-armed on every TX start for the onset fade-in
-static std::atomic<bool>    gSoundTestActive{false};
+static int32_t    gAgcGain       = 256;
+static int32_t    gAgcEnvelope   = 0;
+static uint32_t   gNgHoldCounter = 0;
+static bool       gNgOpen        = false;
+static int32_t    gNgGain        = 0;
+static int32_t    gNgGainTarget  = 0;
+static uint32_t   gVoxLastVoiceMs = 0;
+static uint32_t   gVoxNoiseFloor  = 300;   // tracked ambient mic energy (EMA while idle)
+static uint8_t    gVoxAttack      = 0;     // consecutive loud frames before keying
 
-static int32_t  gAgcGain       = 256;
-static int32_t  gAgcEnvelope   = 0;
-static uint32_t gNgHoldCounter = 0;
-static bool     gNgOpen        = false;
-static int32_t  gNgGain        = 0;
-static int32_t  gNgGainTarget  = 0;
+// RX chain — owned by task_receive. Other tasks request a reset via gRxReset.
+static std::atomic<bool> gRxReset{true};
+static bool       gRxHaveSeq   = false;
+static uint16_t   gRxUnit      = 0;
+static uint32_t   gRxLastNonce = 0;
+static int32_t    gDeempZ      = 0;
+static AdpcmState gLastDecoded = {0, 0};   // for loss concealment
+static bool       gSqActive    = false;
+static uint32_t   gSqLastLoudMs = 0;
 
+// Jitter buffer / playback hand-off between task_receive, task_playback, task_ui
 static std::atomic<bool>    gPlaybackReady{false};
+static std::atomic<bool>    gRxDrain{false};          // END received: play out what is queued
+static std::atomic<bool>    gSquelchOpen{false};
+static std::atomic<bool>    gUnderflowEvent{false};   // playback ran dry while audio was expected
 static std::atomic<uint8_t> gJbTarget{MIN_PLAYBACK_FRAMES};
 static uint32_t             gJbLastAdjust  = 0;
-static uint32_t             gLastUnderflow = 0;
+
+static std::atomic<bool>    gSoundTestActive{false};
 
 static uint32_t gLastActivity  = 0;
 static bool     gDisplayDimmed = false;
@@ -239,19 +174,16 @@ static bool     gSettingsDirty   = false;
 static uint32_t gSettingsDirtyMs = 0;
 static uint32_t gNonceSaved      = 0;
 
-// VOX
-static uint32_t gLastVoiceMs   = 0;
-static uint32_t gVoxNoiseFloor = 300;   // tracked ambient mic energy (EMA while idle)
-static uint8_t  gVoxAttack     = 0;     // consecutive loud frames before keying
-
 // channel scan (task_ui only)
 static uint8_t  gScanCh         = 0;
+static uint8_t  gScanOrigCh     = 0;
 static uint32_t gScanDwellStart = 0;
 static uint32_t gScanBaseRx     = 0;
 
-// perceptual volume curve; value 128 = unity for >> 7 scaling, up to ~2x at max
+// perceptual volume curve; value 128 = unity for >> 7 scaling, up to ~2x at max.
+// Entry 0 (volume 1) is quiet but audible, not mute.
 static const uint8_t LOG_VOL_TABLE[VOLUME_MAX - VOLUME_MIN + 1] = {
-    0,1,2,3,4,5,6,7,9,11,13,16,19,22,26,31,37,43,51,60,70,82,96,112,131,152,177,206,239,255
+    1,2,3,4,5,6,7,8,9,11,13,16,19,22,26,31,37,43,51,60,70,82,96,112,131,152,177,206,239,255
 };
 
 enum MenuState : uint8_t { MENU_NONE, MENU_MAIN, MENU_VOLUME, MENU_SQUELCH, MENU_CHANNEL, MENU_SCAN, MENU_SOUNDTEST };
@@ -266,7 +198,7 @@ static constexpr uint8_t MENU_IDX_SQUELCH   = 2;
 static constexpr uint8_t MENU_IDX_VOX       = 3;
 static constexpr uint8_t MENU_IDX_SCAN      = 4;
 static constexpr uint8_t MENU_IDX_SOUNDTEST = 5;
-static constexpr uint8_t MENU_IDX_BACK      = 6;
+static_assert(sizeof(MENU_ITEMS) / sizeof(MENU_ITEMS[0]) == MENU_ITEM_COUNT, "MENU_ITEMS length");
 
 // push to queue, drop oldest frame if full so audio tasks never block
 template<typename T>
@@ -278,6 +210,41 @@ static inline void queue_push(QueueHandle_t q, const T &item) {
     }
 }
 
+// ---- OLED helpers ---------------------------------------------------------
+
+static void oled_cmd(uint8_t c) {
+#if OLED_DRIVER_SH1106
+    display.oled_command(c);
+#else
+    display.ssd1306_command(c);
+#endif
+}
+
+static bool oled_begin() {
+#if OLED_DRIVER_SH1106
+    return display.begin(OLED_ADDR, true);
+#else
+    return display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+#endif
+}
+
+// Wake or un-dim the display. task_ui only (it owns the I2C bus after setup()).
+static void display_wake() {
+    gLastActivity = millis();
+    if (gDisplayOff) {
+        gDisplayOff    = false;
+        gDisplayDimmed = false;
+        oled_cmd(0xAF);        // display on
+        oled_cmd(0x81);        // restore full contrast
+        oled_cmd(0xFF);
+        gDisplayDirty = true;
+    } else if (gDisplayDimmed) {
+        gDisplayDimmed = false;
+        oled_cmd(0x81);
+        oled_cmd(0xFF);
+    }
+}
+
 // ---- Settings (NVS) -------------------------------------------------------
 
 static void settings_mark_dirty() {
@@ -285,8 +252,19 @@ static void settings_mark_dirty() {
     gSettingsDirtyMs = millis();
 }
 
+static uint16_t unit_id_from_mac() {
+    uint64_t mac = ESP.getEfuseMac();
+    uint32_t h   = (uint32_t)mac ^ (uint32_t)(mac >> 32);
+    h ^= h >> 16;
+    return (uint16_t)h;
+}
+
+static bool nonce_persist(uint32_t n) {
+    return prefs.putUInt("nonce", n) == sizeof(uint32_t);
+}
+
 static void settings_load() {
-    prefs.begin("wt", false);
+    if (!prefs.begin("wt", false)) Serial.println("[NVS] open failed - settings and nonce will not persist");
     uint8_t  vol = prefs.getUChar("vol", VOLUME_DEFAULT);
     uint16_t sq  = prefs.getUShort("sq", SQUELCH_DEFAULT);
     uint8_t  ch  = prefs.getUChar("ch", DEFAULT_CHANNEL_IDX);
@@ -305,12 +283,17 @@ static void settings_load() {
     // advance nonce past any unpersisted window to guarantee no keystream reuse
     uint32_t n = prefs.getUInt("nonce", 0) + NONCE_PERSIST_STRIDE;
     gTxNonce.store(n);
-    gNonceSaved = n;
-    prefs.putUInt("nonce", n);
+    if (nonce_persist(n)) {
+        gNonceSaved = n;
+    } else {
+        Serial.println("[NVS] nonce write failed - will retry");
+        gNonceSaved = n - NONCE_PERSIST_STRIDE;   // forces a retry from settings_flush()
+    }
 }
 
 // All NVS writes happen from task_ui to keep the Preferences handle single-owner.
 static void settings_flush(uint32_t now) {
+    static uint32_t lastNonceTry = 0;
     if (gSettingsDirty && (now - gSettingsDirtyMs) >= SETTINGS_SAVE_DELAY_MS) {
         prefs.putUChar("vol", (uint8_t)gVolume.load());
         prefs.putUShort("sq", (uint16_t)gSquelch.load());
@@ -319,14 +302,17 @@ static void settings_flush(uint32_t now) {
         gSettingsDirty = false;
     }
     uint32_t n = gTxNonce.load();
-    if ((n - gNonceSaved) >= NONCE_PERSIST_STRIDE) {
-        prefs.putUInt("nonce", n);
-        gNonceSaved = n;
+    if ((n - gNonceSaved) >= NONCE_PERSIST_STRIDE && (now - lastNonceTry) >= 1000) {
+        lastNonceTry = now;
+        if (nonce_persist(n)) gNonceSaved = n;
+        else Serial.println("[NVS] nonce write failed - will retry");
     }
 }
 
 // ---- I2S ------------------------------------------------------------------
 
+// APLL is left off: at 8 kHz it is outside the range the APLL can generate on
+// some IDF versions, and the plain PLL is accurate enough for voice.
 static void i2s_speaker_init() {
     i2s_config_t cfg = {};
     cfg.mode                 = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
@@ -337,7 +323,7 @@ static void i2s_speaker_init() {
     cfg.intr_alloc_flags     = ESP_INTR_FLAG_LEVEL1;
     cfg.dma_buf_count        = 4;     // ~64 ms max buffering — lower latency than 6x256
     cfg.dma_buf_len          = 128;
-    cfg.use_apll             = true;
+    cfg.use_apll             = false;
     cfg.tx_desc_auto_clear   = true;
 
     i2s_pin_config_t pins = {};
@@ -360,7 +346,7 @@ static void i2s_mic_init() {
     cfg.intr_alloc_flags     = ESP_INTR_FLAG_LEVEL1;
     cfg.dma_buf_count        = 4;
     cfg.dma_buf_len          = 128;
-    cfg.use_apll             = true;
+    cfg.use_apll             = false;
 
     i2s_pin_config_t pins = {};
     pins.bck_io_num   = I2S_MIC_SCK_PIN;
@@ -397,7 +383,7 @@ static uint8_t lipo_pct(float v) {
 
 // ---- Audio processing -----------------------------------------------------
 
-// use nibble magnitude as a cheap energy proxy for squelch (range ~0..2058)
+// use nibble magnitude as a cheap energy proxy for squelch (range 0..49 per sample)
 static uint32_t compute_energy(const uint8_t *adpcmData, uint8_t len) {
     uint32_t energy = 0;
     for (uint8_t i = 0; i < len; i++) {
@@ -433,28 +419,24 @@ static void publish_audio_peak(const int16_t *buf, uint16_t len) {
         gAudioPeak.store(p, std::memory_order_relaxed);
 }
 
-static void remove_dc_offset(int16_t *buf, uint16_t len) {
-    if (len == 0) return;
-    int32_t sum = 0;
-    for (uint16_t i = 0; i < len; i++) sum += buf[i];
-    int16_t dc = (int16_t)(sum / len);
-    for (uint16_t i = 0; i < len; i++) buf[i] -= dc;
-}
-
+// DC blocker, ~40 Hz corner. Replaces the old per-block mean subtraction, which
+// stepped the signal at every block edge.
 static void apply_highpass(int16_t *buf, uint16_t len) {
     for (uint16_t i = 0; i < len; i++) {
         int32_t x = (int32_t)buf[i];
-        int32_t y = x - gHpZ1 + (gHpZ2 * 31 >> 5);
+        int32_t y = x - gHpZ1 + ((gHpZ2 * 31) >> 5);
         gHpZ1 = x;
         gHpZ2 = y;
         buf[i] = (int16_t)((y > 32767) ? 32767 : (y < -32768) ? -32768 : y);
     }
 }
 
+// One-pole low-pass, alpha = 7/8 (~2.6 kHz at 8 kHz): trims the top of the band
+// without muffling speech.
 static void apply_lowpass(int16_t *buf, uint16_t len) {
     for (uint16_t i = 0; i < len; i++) {
         int32_t x = (int32_t)buf[i];
-        gLpZ += (x - gLpZ) >> 2;
+        gLpZ += ((x - gLpZ) * 7) >> 3;
         buf[i] = (int16_t)((gLpZ > 32767) ? 32767 : (gLpZ < -32768) ? -32768 : gLpZ);
     }
 }
@@ -462,21 +444,23 @@ static void apply_lowpass(int16_t *buf, uint16_t len) {
 static void apply_preemphasis(int16_t *buf, uint16_t len) {
     for (uint16_t i = 0; i < len; i++) {
         int32_t x   = (int32_t)buf[i];
-        int32_t out = x - ((gPreempZ * 13) >> 4);
+        int32_t out = x - ((gPreempZ * EMPH_NUM) >> 4);
         gPreempZ    = x;
         buf[i] = (int16_t)((out > 32767) ? 32767 : (out < -32768) ? -32768 : out);
     }
 }
 
+// Exact inverse of apply_preemphasis, so the pair is flat end to end.
 static void apply_deemphasis(int16_t *buf, uint16_t len) {
     for (uint16_t i = 0; i < len; i++) {
-        int32_t x = (int32_t)buf[i];
-        gDeempZ  += ((x - gDeempZ) * 13) >> 4;
-        buf[i] = (int16_t)((gDeempZ > 32767) ? 32767 : (gDeempZ < -32768) ? -32768 : gDeempZ);
+        int32_t y = (int32_t)buf[i] + ((gDeempZ * EMPH_NUM) >> 4);
+        y = (y > 32767) ? 32767 : (y < -32768) ? -32768 : y;
+        gDeempZ = y;
+        buf[i]  = (int16_t)y;
     }
 }
 
-// narrow bandpass boost around 800–2400 Hz for speech intelligibility
+// gentle bandpass boost (roughly 150-900 Hz: low-pass at 1/8 minus low-pass at 1/2)
 static void apply_speech_eq(int16_t *buf, uint16_t len) {
     for (uint16_t i = 0; i < len; i++) {
         int32_t x        = (int32_t)buf[i];
@@ -493,48 +477,52 @@ static void apply_speech_eq(int16_t *buf, uint16_t len) {
 static void apply_limiter(int16_t *buf, uint16_t len) {
     for (uint16_t i = 0; i < len; i++) {
         int32_t s   = buf[i];
-        int32_t abs = s < 0 ? -s : s;
-        if (abs > gLimEnv) gLimEnv = abs;
-        else gLimEnv -= (gLimEnv - abs) >> 6;
+        int32_t mag = s < 0 ? -s : s;
+        if (mag > gLimEnv) gLimEnv = mag;
+        else gLimEnv -= (gLimEnv - mag) >> 6;
         if (gLimEnv > 28000) s = (s * 28000) / gLimEnv;
         buf[i] = (int16_t)((s > 29000) ? 29000 : (s < -29000) ? -29000 : s);
     }
 }
 
-// Saturating left-shift: boosts quiet mic signals before the AGC/DSP chain.
-// Clamps to [-32768, 32767] so loud inputs don't wrap — the limiter downstream
-// then smooths any peaks that still hit the ceiling.
+// Saturating gain: boosts quiet mic signals before the AGC/DSP chain. Clamps to
+// [-32768, 32767] so loud inputs don't wrap — the limiter downstream then smooths
+// any peaks that still hit the ceiling.
 static void apply_pregain(int16_t *buf, uint16_t len, uint8_t shift) {
     for (uint16_t i = 0; i < len; i++) {
-        int32_t s = (int32_t)buf[i] << shift;
+        int32_t s = (int32_t)buf[i] * (1 << shift);
         buf[i] = (int16_t)((s > 32767) ? 32767 : (s < -32768) ? -32768 : s);
     }
 }
 
 static void apply_fade_in(int16_t *buf, uint16_t len, uint16_t fadeLen) {
     uint16_t n = (len < fadeLen) ? len : fadeLen;
+    if (n == 0) return;
     for (uint16_t i = 0; i < n; i++)
         buf[i] = (int16_t)(((int32_t)buf[i] * i) / n);
 }
 
 static void apply_fade_out(int16_t *buf, uint16_t len, uint16_t fadeLen) {
     if (len < fadeLen) fadeLen = len;
+    if (fadeLen == 0) return;
     uint16_t start = len - fadeLen;
     for (uint16_t i = 0; i < fadeLen; i++)
         buf[start + i] = (int16_t)(((int32_t)buf[start + i] * (fadeLen - i)) / fadeLen);
 }
 
+// The gain update runs once per capture block: it rises slowly (>>6) and falls
+// quickly (>>4) when the input gets loud.
 static void apply_agc(int16_t *buf, uint16_t len) {
     for (uint16_t i = 0; i < len; i++) {
-        int32_t abs = buf[i] < 0 ? -buf[i] : buf[i];
-        if (abs > gAgcEnvelope) gAgcEnvelope += (abs - gAgcEnvelope) >> 2;
-        else                    gAgcEnvelope += (abs - gAgcEnvelope) >> 8;
+        int32_t mag = buf[i] < 0 ? -buf[i] : buf[i];
+        if (mag > gAgcEnvelope) gAgcEnvelope += (mag - gAgcEnvelope) >> 2;
+        else                    gAgcEnvelope += (mag - gAgcEnvelope) >> 8;
     }
     int32_t targetGain = (gAgcEnvelope > 0) ? (24000L * 256) / gAgcEnvelope : 256;
-    if (targetGain > 4096) targetGain = 4096;   // 16x ceiling (was 4x) for INMP441
+    if (targetGain > 4096) targetGain = 4096;   // 16x ceiling for INMP441
     if (targetGain < 64)   targetGain = 64;
-    if (targetGain > gAgcGain) gAgcGain += (targetGain - gAgcGain) >> 6;   // attack (was >>9)
-    else                       gAgcGain += (targetGain - gAgcGain) >> 4;   // fast release
+    if (targetGain > gAgcGain) gAgcGain += (targetGain - gAgcGain) >> 6;   // gain rises slowly
+    else                       gAgcGain += (targetGain - gAgcGain) >> 4;   // and drops fast
 
     for (uint16_t i = 0; i < len; i++) {
         int32_t s = ((int32_t)buf[i] * gAgcGain) >> 8;
@@ -543,6 +531,7 @@ static void apply_agc(int16_t *buf, uint16_t len) {
 }
 
 static void apply_noise_gate(int16_t *buf, uint16_t len, uint16_t openThresh, uint16_t closeThresh) {
+    if (len == 0) return;
     int32_t rms = 0;
     for (uint16_t i = 0; i < len; i++) {
         int32_t s = buf[i];
@@ -578,6 +567,30 @@ static void apply_noise_gate(int16_t *buf, uint16_t len, uint16_t openThresh, ui
     }
 }
 
+// Reset the TX-only DSP state (task_capture, at the start of a transmission).
+// The DC blocker is left alone: it keeps running while VOX monitors the mic.
+static void tx_dsp_reset() {
+    gLpZ = 0;
+    gPreempZ = 0;
+    gEqZ1 = gEqZ2 = 0;
+    gLimEnv = 0;
+    gAgcGain       = 256;
+    gAgcEnvelope   = 0;
+    gNgOpen        = false;
+    gNgHoldCounter = 0;
+    gNgGain        = 0;
+    gNgGainTarget  = 0;
+}
+
+// Reset the RX-only state (task_receive).
+static void rx_state_reset() {
+    gRxHaveSeq    = false;
+    gDeempZ       = 0;
+    gLastDecoded  = {0, 0};
+    gSqActive     = false;
+    gSquelchOpen.store(false);
+}
+
 // ---- Signal quality -------------------------------------------------------
 
 // Called every task_ui tick (~10 ms). Instant attack to the latest peak, gradual
@@ -604,23 +617,25 @@ static void update_audio_meter() {
     }
 }
 
+// The nRF24 has no real RSSI, only the RPD flag ("carrier above -64 dBm"). So the
+// strength bars come from the *fraction* of packets in the window that had RPD set.
 static void update_signal_bars() {
     uint32_t now     = millis();
     uint32_t elapsed = now - gSignalWindowStart;
     if (elapsed < SIGNAL_WINDOW_MS) return;
 
-    uint32_t rx    = gPktsInWindow.exchange(0);
-    uint32_t lost  = gLostInWindow.exchange(0);
-    uint32_t total = rx + lost;
+    uint32_t rx     = gPktsInWindow.exchange(0);
+    uint32_t lost   = gLostInWindow.exchange(0);
+    uint32_t strong = gStrongInWindow.exchange(0);
+    uint32_t total  = rx + lost;
 
     uint8_t qualityPct = (total > 0) ? (uint8_t)((rx * 100u) / total) : 0;
+    uint8_t strongPct  = (rx > 0) ? (uint8_t)((strong * 100u) / rx) : 0;
 
-    int8_t rssi = gRssiLast.load();
-    uint8_t rssiBars = 0;
-    if      (rssi > -60) rssiBars = 4;
-    else if (rssi > -75) rssiBars = 3;
-    else if (rssi > -85) rssiBars = 2;
-    else if (rssi > -95) rssiBars = 1;
+    uint8_t rssiBars = 1;
+    if      (strongPct >= 90) rssiBars = 4;
+    else if (strongPct >= 50) rssiBars = 3;
+    else if (strongPct >= 10) rssiBars = 2;
 
     uint8_t deliveryBars = 0;
     if      (qualityPct > 90) deliveryBars = 4;
@@ -628,22 +643,23 @@ static void update_signal_bars() {
     else if (qualityPct > 40) deliveryBars = 2;
     else if (qualityPct > 10) deliveryBars = 1;
 
-    // worst of RSSI and packet delivery rate; show 0 when idle (no traffic)
+    // worst of signal strength and packet delivery rate; show 0 when idle (no traffic)
     gSignalBars        = (total == 0) ? 0 : ((rssiBars < deliveryBars) ? rssiBars : deliveryBars);
     gSignalWindowStart = now;
 }
 
+// Grow by one frame per underflow event; shrink slowly when the queue stays deep.
 static void update_jitter_buffer() {
     uint32_t now    = millis();
     uint32_t qDepth = (uint32_t)uxQueueMessagesWaiting(rxQueue);
     uint8_t  target = (uint8_t)gJbTarget;
 
-    if (now - gLastUnderflow < JB_GROW_THRESH_MS) {
+    if (gUnderflowEvent.exchange(false)) {
         if (target < MAX_PLAYBACK_FRAMES) {
             target++;
             gJbTarget.store(target);
-            gJbLastAdjust = now;
         }
+        gJbLastAdjust = now;
     } else if ((now - gJbLastAdjust) > JB_SHRINK_THRESH_MS && qDepth > (uint32_t)(target + 2) && target > MIN_PLAYBACK_FRAMES) {
         target--;
         gJbTarget.store(target);
@@ -654,14 +670,14 @@ static void update_jitter_buffer() {
 // ---- Display --------------------------------------------------------------
 
 static void draw_battery_icon(uint8_t x, uint8_t y, uint8_t pct) {
-    display.drawRect(x, y, 18, 8, SSD1306_WHITE);
-    display.fillRect(x + 18, y + 2, 2, 4, SSD1306_WHITE);
+    display.drawRect(x, y, 18, 8, OLED_WHITE);
+    display.fillRect(x + 18, y + 2, 2, 4, OLED_WHITE);
     uint8_t fill = (uint8_t)(pct * 16u / 100u);
-    if (fill > 0) display.fillRect(x + 1, y + 1, fill, 6, SSD1306_WHITE);
+    if (fill > 0) display.fillRect(x + 1, y + 1, fill, 6, OLED_WHITE);
     if (gBatCritical && ((millis() / 500) & 1)) {
-        display.fillRect(x, y, 20, 8, SSD1306_BLACK);
-        display.drawRect(x, y, 18, 8, SSD1306_WHITE);
-        display.fillRect(x + 18, y + 2, 2, 4, SSD1306_WHITE);
+        display.fillRect(x, y, 20, 8, OLED_BLACK);
+        display.drawRect(x, y, 18, 8, OLED_WHITE);
+        display.fillRect(x + 18, y + 2, 2, 4, OLED_WHITE);
     }
 }
 
@@ -670,8 +686,8 @@ static void draw_signal_bars(uint8_t x, uint8_t y, uint8_t bars) {
         uint8_t h  = (i + 1) * 3;
         uint8_t bx = x + i * 5;
         uint8_t by = y + (12 - h);
-        if (i < bars) display.fillRect(bx, by, 4, h, SSD1306_WHITE);
-        else          display.drawRect(bx, by, 4, h, SSD1306_WHITE);
+        if (i < bars) display.fillRect(bx, by, 4, h, OLED_WHITE);
+        else          display.drawRect(bx, by, 4, h, OLED_WHITE);
     }
 }
 
@@ -682,14 +698,14 @@ static void draw_meter_bars(uint8_t x, uint8_t baseY, uint8_t bars) {
         uint8_t h  = (uint8_t)((i + 1) * 3);
         uint8_t bx = x + i * 5;
         uint8_t by = baseY - h;
-        if (i < bars) display.fillRect(bx, by, 4, h, SSD1306_WHITE);
-        else          display.drawRect(bx, by, 4, h, SSD1306_WHITE);
+        if (i < bars) display.fillRect(bx, by, 4, h, OLED_WHITE);
+        else          display.drawRect(bx, by, 4, h, OLED_WHITE);
     }
 }
 
 static void draw_splash_screen() {
     display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
+    display.setTextColor(OLED_WHITE);
     display.setTextSize(2);
     display.setCursor(4, 10);
     display.print(FW_NAME);
@@ -697,15 +713,19 @@ static void draw_splash_screen() {
     display.setCursor(4, 34);
     display.print("Firmware v");
     display.print(FW_VERSION);
-    display.setCursor(4, 48);
+    display.setCursor(4, 46);
     display.print(RADIO_ENCRYPTION ? "Encrypted link" : "Open link");
+    if (RADIO_ENCRYPTION && RADIO_KEY_IS_DEFAULT) {
+        display.setCursor(4, 56);
+        display.print("DEFAULT KEY!");
+    }
     display.display();
 }
 
 static void draw_main_screen() {
     uint8_t ch = (uint8_t)gChannelIdx;
     display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
+    display.setTextColor(OLED_WHITE);
     display.setTextSize(1);
 
     // Top left: battery icon + percentage
@@ -734,7 +754,7 @@ static void draw_main_screen() {
 
     // Below center: frequency
     char freqBuf[12];
-    snprintf(freqBuf, sizeof(freqBuf), "%u MHz", CHANNEL_MHZ[ch]);
+    snprintf(freqBuf, sizeof(freqBuf), "%u MHz", (unsigned)channel_mhz(ch));
     uint8_t freqLen = (uint8_t)strlen(freqBuf);
     display.setTextSize(1);
     display.setCursor((128 - freqLen * 6) / 2, 44);
@@ -780,10 +800,10 @@ static void draw_menu_screen() {
     display.setTextSize(1);
 
     // Header
-    display.setTextColor(SSD1306_WHITE);
+    display.setTextColor(OLED_WHITE);
     display.setCursor(4, 1);
     display.print("SETTINGS");
-    display.drawFastHLine(0, 10, 128, SSD1306_WHITE);
+    display.drawFastHLine(0, 10, 128, OLED_WHITE);
 
     const uint8_t VIS = 5;
     const uint8_t ROW = 10;    // px per row
@@ -796,10 +816,10 @@ static void draw_menu_screen() {
         bool    sel = (i == gMenuSel);
 
         if (sel) {
-            display.fillRect(0, y, 128, ROW, SSD1306_WHITE);
-            display.setTextColor(SSD1306_BLACK);
+            display.fillRect(0, y, 128, ROW, OLED_WHITE);
+            display.setTextColor(OLED_BLACK);
         } else {
-            display.setTextColor(SSD1306_WHITE);
+            display.setTextColor(OLED_WHITE);
         }
 
         // Label
@@ -820,7 +840,7 @@ static void draw_menu_screen() {
 static void draw_value_screen(const char *label, int32_t val, int32_t minv, int32_t maxv) {
     display.clearDisplay();
     display.setTextSize(1);
-    display.setTextColor(SSD1306_WHITE);
+    display.setTextColor(OLED_WHITE);
     display.setCursor(0, 0);
     display.print(label);
     display.setTextSize(3);
@@ -828,8 +848,8 @@ static void draw_value_screen(const char *label, int32_t val, int32_t minv, int3
     display.print(val);
     int32_t range = maxv - minv;
     uint8_t barW  = (range > 0) ? (uint8_t)(((val - minv) * 120) / range) : 0;
-    display.drawRect(4, 54, 120, 8, SSD1306_WHITE);
-    if (barW > 0) display.fillRect(4, 54, barW, 8, SSD1306_WHITE);
+    display.drawRect(4, 54, 120, 8, OLED_WHITE);
+    if (barW > 0) display.fillRect(4, 54, barW, 8, OLED_WHITE);
     display.display();
 }
 
@@ -837,10 +857,10 @@ static void draw_channel_screen() {
     uint8_t ch = (uint8_t)gChannelIdx;
     display.clearDisplay();
     display.setTextSize(1);
-    display.setTextColor(SSD1306_WHITE);
+    display.setTextColor(OLED_WHITE);
     display.setCursor(0, 0);
     display.print("Channel Select");
-    display.drawFastHLine(0, 9, 128, SSD1306_WHITE);
+    display.drawFastHLine(0, 9, 128, OLED_WHITE);
     display.setTextSize(2);
     display.setCursor(10, 18);
     display.print("CH ");
@@ -849,7 +869,7 @@ static void draw_channel_screen() {
     display.setCursor(10, 38);
     display.print(CHANNEL_NAMES[ch]);
     display.setCursor(10, 50);
-    display.print(CHANNEL_MHZ[ch]);
+    display.print(channel_mhz(ch));
     display.print(" MHz");
     display.display();
 }
@@ -857,17 +877,17 @@ static void draw_channel_screen() {
 static void draw_scan_screen() {
     display.clearDisplay();
     display.setTextSize(1);
-    display.setTextColor(SSD1306_WHITE);
+    display.setTextColor(OLED_WHITE);
     display.setCursor(0, 0);
     display.print("Scanning...");
-    display.drawFastHLine(0, 9, 128, SSD1306_WHITE);
+    display.drawFastHLine(0, 9, 128, OLED_WHITE);
     display.setTextSize(2);
     display.setCursor(10, 20);
     display.print("CH ");
     display.print(gScanCh + 1);
     display.setTextSize(1);
     display.setCursor(10, 44);
-    display.print(CHANNEL_MHZ[gScanCh]);
+    display.print(channel_mhz(gScanCh));
     display.print(" MHz");
     display.setCursor(0, 56);
     display.print("BACK = stop");
@@ -877,10 +897,10 @@ static void draw_scan_screen() {
 static void draw_soundtest_screen() {
     display.clearDisplay();
     display.setTextSize(1);
-    display.setTextColor(SSD1306_WHITE);
+    display.setTextColor(OLED_WHITE);
     display.setCursor(16, 0);
     display.print("[ SOUND TEST ]");
-    display.drawFastHLine(0, 9, 128, SSD1306_WHITE);
+    display.drawFastHLine(0, 9, 128, OLED_WHITE);
     display.setTextSize(2);
     display.setCursor(10, 16);
     display.print("1kHz Tone");
@@ -897,30 +917,59 @@ static void draw_soundtest_screen() {
 
 static void update_display() {
     switch (gMenu) {
-        case MENU_NONE:    draw_main_screen();  break;
-        case MENU_MAIN:    draw_menu_screen();  break;
-        case MENU_VOLUME:  draw_value_screen("Volume",  gVolume,  VOLUME_MIN,  VOLUME_MAX);  break;
-        case MENU_SQUELCH: draw_value_screen("Squelch", gSquelch, SQUELCH_MIN, SQUELCH_MAX); break;
+        case MENU_NONE:      draw_main_screen();      break;
+        case MENU_MAIN:      draw_menu_screen();      break;
+        case MENU_VOLUME:    draw_value_screen("Volume",  gVolume,  VOLUME_MIN,  VOLUME_MAX);  break;
+        case MENU_SQUELCH:   draw_value_screen("Squelch", gSquelch, SQUELCH_MIN, SQUELCH_MAX); break;
         case MENU_CHANNEL:   draw_channel_screen();   break;
         case MENU_SCAN:      draw_scan_screen();      break;
         case MENU_SOUNDTEST: draw_soundtest_screen(); break;
     }
 }
 
+// Low battery: tell the user, then deep-sleep to keep the LiPo from over-discharging.
+static void battery_shutdown() {
+    display.clearDisplay();
+    display.setTextColor(OLED_WHITE);
+    display.setTextSize(2);
+    display.setCursor(4, 8);
+    display.print("Battery");
+    display.setCursor(4, 28);
+    display.print("empty");
+    display.setTextSize(1);
+    display.setCursor(4, 52);
+    display.print("Shutting down");
+    display.display();
+    if (gDisplayOff) oled_cmd(0xAF);
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    oled_cmd(0xAE);
+    xSemaphoreTake(radioMutex, portMAX_DELAY);
+    radio.powerDown();
+    esp_deep_sleep_start();     // no wake source: power-cycle / reset to wake
+}
+
 // ---- Radio ----------------------------------------------------------------
 
+// Caller holds radioMutex and gTransmitting is false.
 static void radio_apply_channel(uint8_t idx) {
+    gChannelIdx.store(idx);          // changes together with the radio, under the mutex
     xQueueReset(rxQueue);
     gPlaybackReady.store(false);
-    gRxFirstPacket   = true;
-    gLastDecodeState = {0, 0};
-    gHpZ1 = gHpZ2 = gLpZ = 0;
-    gDeempZ = gPreempZ = 0;
-    gEqZ1 = gEqZ2 = 0;
-    gLimEnv = 0;
+    gRxDrain.store(false);
+    gRxReset.store(true);            // task_receive clears its own state
     radio.stopListening();
     radio.setChannel(CHANNEL_LIST[idx]);
-    if (!gTransmitting.load()) radio.startListening();
+    radio.startListening();
+}
+
+// Switch channel unless we are transmitting (the TX channel must not change under
+// a running transmission). Returns true if the channel was applied.
+static bool channel_set(uint8_t idx) {
+    xSemaphoreTake(radioMutex, portMAX_DELAY);
+    bool ok = !gTransmitting.load();
+    if (ok) radio_apply_channel(idx);
+    xSemaphoreGive(radioMutex);
+    return ok;
 }
 
 static void radio_init() {
@@ -928,7 +977,7 @@ static void radio_init() {
     if (!radio.begin()) {
         display.clearDisplay();
         display.setTextSize(1);
-        display.setTextColor(SSD1306_WHITE);
+        display.setTextColor(OLED_WHITE);
         display.setCursor(0, 0);
         display.print("Radio FAIL");
         display.setCursor(0, 12);
@@ -949,41 +998,39 @@ static void radio_init() {
     radio.startListening();
 }
 
-// caller must hold radioMutex. Performs the full TX<->RX transition + state flush.
+// caller must hold radioMutex. Performs the full TX<->RX transition. Audio DSP
+// state is NOT touched here: each task resets its own (gTxFirstFrame / gRxReset).
 static void radio_set_tx(bool tx) {
     if (tx) {
-        gRxLastSeq       = 0xFF;
-        gLastDecodeState = {0, 0};
-        gHpZ1 = gHpZ2 = gLpZ = 0;
-        gPreempZ = gEqZ1 = gEqZ2 = 0;
-        gLimEnv = 0;
-        gAgcGain       = 256;
-        gAgcEnvelope   = 0;
-        gNgOpen        = false;
-        gNgHoldCounter = 0;
-        gNgGain        = 0;
-        gNgGainTarget  = 0;
-        gTxPktCounter  = 0;
-        gTxFirstFrame  = true;
+        gTxFirstFrame.store(true);
+        gRxReset.store(true);
+        gRxDrain.store(false);
+        gPlaybackReady.store(false);
         xQueueReset(txQueue);
         xQueueReset(rxQueue);
         xQueueReset(sidetoneQueue);
         radio.stopListening();
         gTxStartMs.store(millis());
     } else {
-        // tell the receiver we stopped; send a few times since END may be lost
+        // send what is still queued so the end of the last word isn't cut off ...
+        TxPacket tp;
+        while (xQueueReceive(txQueue, &tp, 0) == pdTRUE) radio.write(tp.raw, NRF_PAYLOAD_SIZE);
+
+        // ... then tell the receiver we stopped; send a few times since END may be lost
         Packet endPkt = {};
-        endPkt.type  = PKT_END;
-        endPkt.seq   = gTxSeq++;
-        endPkt.nonce = gTxNonce.fetch_add(1);
+        endPkt.typeLen = pkt_make_typelen(PKT_END, 0);
+        endPkt.nonce   = gTxNonce.fetch_add(1);
+        endPkt.unit    = gUnitId;
+        packet_seal(endPkt, LINK_KEY, RADIO_ENCRYPTION, (uint8_t)gChannelIdx);
         for (int i = 0; i < 3; i++) radio.write(&endPkt, NRF_PAYLOAD_SIZE);
         radio.txStandBy();
+
         xQueueReset(txQueue);
         xQueueReset(rxQueue);
         xQueueReset(sidetoneQueue);
-        gRxFirstPacket = true;
+        gRxReset.store(true);
+        gRxDrain.store(false);
         gPlaybackReady.store(false);
-        gDeempZ = 0;
         radio.startListening();
     }
 }
@@ -1032,6 +1079,7 @@ static bool btn_fell(uint8_t idx) {
     return false;
 }
 
+// Auto-repeat: first after LONGPRESS_MS, then every REPEAT_MS while held.
 static bool btn_repeat(uint8_t idx) {
     BtnState &b  = btnStates[idx];
     uint32_t now = millis();
@@ -1048,22 +1096,19 @@ static bool btn_repeat(uint8_t idx) {
     return false;
 }
 
-static void btn_clear_hold(uint8_t idx) { btnStates[idx].held = false; }
-
 static void change_channel(int8_t delta) {
     int16_t ch = (int16_t)(uint8_t)gChannelIdx + delta;
     if (ch < 0 || ch >= CHANNEL_COUNT) return;
-    gChannelIdx.store((uint8_t)ch);
-    xSemaphoreTake(radioMutex, portMAX_DELAY);
-    radio_apply_channel((uint8_t)ch);
-    xSemaphoreGive(radioMutex);
+    if (!channel_set((uint8_t)ch)) return;     // ignored while transmitting
     settings_mark_dirty();
     gDisplayDirty = true;
 }
 
 static void start_scan() {
+    if (gTransmitting.load()) return;
     gMenu           = MENU_SCAN;
-    gScanCh         = (uint8_t)gChannelIdx;
+    gScanOrigCh     = (uint8_t)gChannelIdx;
+    gScanCh         = gScanOrigCh;
     gScanDwellStart = millis();
     gScanBaseRx     = gPktsReceived.load();
     gDisplayDirty   = true;
@@ -1081,26 +1126,20 @@ static void handle_menu_buttons() {
     bool upAct   = upFell   || upRep;
     bool downAct = downFell || downRep;
 
-    if (upFell || downFell || backFell || selFell) gLastActivity = millis();
-
-    if (gDisplayOff && (upFell || downFell || backFell || selFell)) {
-        gDisplayOff    = false;
-        gDisplayDimmed = false;
-        display.ssd1306_command(0xAF);        // display on
-        display.ssd1306_command(0x81);        // restore full contrast
-        display.ssd1306_command(0xFF);
-        gDisplayDirty = true;
-        return;
-    }
-    if (gDisplayDimmed && (upFell || downFell || backFell || selFell)) {
-        gDisplayDimmed = false;
-        display.ssd1306_command(0x81);
-        display.ssd1306_command(0xFF);
+    bool anyFell = upFell || downFell || backFell || selFell;
+    if (anyFell || upRep || downRep) {
+        bool wasOff = gDisplayOff;
+        display_wake();
+        if (wasOff && anyFell) return;     // the press that wakes the screen is swallowed
     }
 
     // Scan mode: only BACK is interactive (cancel). Stepping is in task_ui.
     if (gMenu == MENU_SCAN) {
-        if (backFell) { gMenu = MENU_MAIN; gDisplayDirty = true; }
+        if (backFell) {
+            channel_set(gScanOrigCh);      // cancelling puts you back where you started
+            gMenu = MENU_MAIN;
+            gDisplayDirty = true;
+        }
         return;
     }
 
@@ -1113,6 +1152,7 @@ static void handle_menu_buttons() {
                 if (gMenuSel > 0) { gMenuSel--; gDisplayDirty = true; }
                 break;
             case MENU_VOLUME:
+            case MENU_SOUNDTEST:
                 if ((uint8_t)gVolume < VOLUME_MAX) { gVolume++; settings_mark_dirty(); gDisplayDirty = true; }
                 break;
             case MENU_SQUELCH:
@@ -1125,12 +1165,8 @@ static void handle_menu_buttons() {
             case MENU_CHANNEL:
                 change_channel(+1);
                 break;
-            case MENU_SOUNDTEST:
-                if ((uint8_t)gVolume < VOLUME_MAX) { gVolume++; settings_mark_dirty(); gDisplayDirty = true; }
-                break;
             default: break;
         }
-        btn_clear_hold(0);
     }
 
     if (downAct) {
@@ -1142,6 +1178,7 @@ static void handle_menu_buttons() {
                 if (gMenuSel < MENU_ITEM_COUNT - 1) { gMenuSel++; gDisplayDirty = true; }
                 break;
             case MENU_VOLUME:
+            case MENU_SOUNDTEST:
                 if ((uint8_t)gVolume > VOLUME_MIN) { gVolume--; settings_mark_dirty(); gDisplayDirty = true; }
                 break;
             case MENU_SQUELCH:
@@ -1153,12 +1190,8 @@ static void handle_menu_buttons() {
             case MENU_CHANNEL:
                 change_channel(-1);
                 break;
-            case MENU_SOUNDTEST:
-            if ((uint8_t)gVolume > VOLUME_MIN) { gVolume--; settings_mark_dirty(); gDisplayDirty = true; }
-                break;
             default: break;
         }
-        btn_clear_hold(1);
     }
 
     if (backFell) {
@@ -1208,6 +1241,12 @@ static void handle_menu_buttons() {
 
 static void scan_step() {
     uint32_t now = millis();
+    if (gTransmitting.load()) {                     // VOX keyed while scanning: stay on this channel
+        settings_mark_dirty();
+        gMenu = MENU_NONE;
+        gDisplayDirty = true;
+        return;
+    }
     if (gPktsReceived.load() != gScanBaseRx) {     // valid traffic on this channel -> stop
         settings_mark_dirty();                      // radio already on gChannelIdx; just persist it
         gMenu = MENU_NONE;
@@ -1215,14 +1254,13 @@ static void scan_step() {
         return;
     }
     if (now - gScanDwellStart >= SCAN_DWELL_MS) {
-        gScanCh = (uint8_t)((gScanCh + 1) % CHANNEL_COUNT);
-        gChannelIdx.store(gScanCh);
-        xSemaphoreTake(radioMutex, portMAX_DELAY);
-        radio_apply_channel(gScanCh);
-        xSemaphoreGive(radioMutex);
-        gScanDwellStart = now;
-        gScanBaseRx     = gPktsReceived.load();
-        gDisplayDirty   = true;
+        uint8_t next = (uint8_t)((gScanCh + 1) % CHANNEL_COUNT);
+        if (channel_set(next)) {
+            gScanCh         = next;
+            gScanDwellStart = now;
+            gScanBaseRx     = gPktsReceived.load();
+            gDisplayDirty   = true;
+        }
     }
 }
 
@@ -1230,39 +1268,49 @@ static void scan_step() {
 
 static void task_capture(void *) {
     static int16_t    pcmBuf[MIC_CAPTURE_SAMPLES];
-    static uint8_t    adpcmOut[MIC_CAPTURE_SAMPLES / 2 + 1];
+    static uint8_t    adpcmOut[ADPCM_BYTES_PER_PKT];
     static AdpcmState encState = {0, 0};
+    const uint16_t    samples  = MIC_CAPTURE_SAMPLES;
 
     while (true) {
         bool tx      = gTransmitting.load();
         // Keep monitoring the mic during a TX-timeout latch so VOX can release
-        // (clear gVoxActive) once the operator actually stops talking.
-        bool monitor = gVoxEnable.load() && !gPttHeld.load();
+        // (clear gVoxActive) once the operator actually stops talking. VOX is off
+        // during the speaker sound test so the test tone can't key the radio.
+        bool monitor = gVoxEnable.load() && !gPttHeld.load() && !gSoundTestActive.load();
 
         if (!tx && !monitor) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
 
-        size_t got = 0;
-        if (i2s_read(I2S_NUM_1, pcmBuf, sizeof(pcmBuf), &got, pdMS_TO_TICKS(20)) != ESP_OK || got == 0)
-            continue;
+        // Always work on whole frames: a partial read is dropped, never encoded.
+        uint8_t *dst   = (uint8_t *)pcmBuf;
+        size_t   total = 0;
+        bool     ok    = true;
+        while (total < sizeof(pcmBuf)) {
+            size_t got = 0;
+            if (i2s_read(I2S_NUM_1, dst + total, sizeof(pcmBuf) - total, &got, pdMS_TO_TICKS(20)) != ESP_OK || got == 0) {
+                ok = false;
+                break;
+            }
+            total += got;
+        }
+        if (!ok) continue;
 
-        uint16_t samples = (uint16_t)(got / sizeof(int16_t));
-        remove_dc_offset(pcmBuf, samples);
         apply_highpass(pcmBuf, samples);
 
         // VOX: decide TX state from clean (pre-AGC) mic energy.
         // Open threshold adapts to the background level so a noisy supply (e.g. USB)
         // raises the bar instead of false-keying; voice must clear both an absolute
         // floor and a multiple of the recently-measured noise floor, for a few frames.
-        if (gVoxEnable.load() && !gPttHeld.load()) {
+        if (monitor) {
             uint32_t e          = pcm_energy(pcmBuf, samples);
             uint32_t openThresh = gVoxNoiseFloor * VOX_NOISE_RATIO;
             if (openThresh < VOX_OPEN_ENERGY) openThresh = VOX_OPEN_ENERGY;
 
             if (e >= openThresh) {
-                gLastVoiceMs = millis();
+                gVoxLastVoiceMs = millis();
                 if (gVoxAttack < VOX_ATTACK_FRAMES) gVoxAttack++;
                 if (gVoxAttack >= VOX_ATTACK_FRAMES && !gVoxActive.load()) {
                     gVoxActive.store(true);
@@ -1271,7 +1319,7 @@ static void task_capture(void *) {
             } else {
                 gVoxAttack = 0;
                 if (gVoxActive.load()) {
-                    if ((millis() - gLastVoiceMs) >= VOX_HANG_MS) {
+                    if ((millis() - gVoxLastVoiceMs) >= VOX_HANG_MS) {
                         gVoxActive.store(false);
                         request_tx_state();
                     }
@@ -1285,6 +1333,12 @@ static void task_capture(void *) {
 
         if (!gTransmitting.load()) continue;   // monitoring only, not actually transmitting
 
+        bool firstFrame = gTxFirstFrame.exchange(false);
+        if (firstFrame) {
+            tx_dsp_reset();
+            encState = {0, 0};
+        }
+
         apply_pregain(pcmBuf, samples, MIC_PREGAIN_SHIFT);
         apply_preemphasis(pcmBuf, samples);
         apply_speech_eq(pcmBuf, samples);
@@ -1293,10 +1347,7 @@ static void task_capture(void *) {
         apply_noise_gate(pcmBuf, samples, 80, 40);
         apply_limiter(pcmBuf, samples);
 
-        if (gTxFirstFrame) {
-            apply_fade_in(pcmBuf, samples, 32);
-            gTxFirstFrame = false;
-        }
+        if (firstFrame) apply_fade_in(pcmBuf, samples, 64);   // hides the DC-blocker/AGC onset
 
         publish_audio_peak(pcmBuf, samples);   // TX: mic level for the on-screen meter
 
@@ -1307,40 +1358,25 @@ static void task_capture(void *) {
             sf.pcm[i] = (int16_t)(pcmBuf[i] >> SIDETONE_SHIFT);
         queue_push(sidetoneQueue, sf);
 
-        uint8_t  channel = (uint8_t)gChannelIdx;
-        uint16_t offset  = 0;
-        while (offset < samples) {
-            uint16_t count = samples - offset;
-            if (count > ADPCM_SAMPLES_PER_PKT) count = ADPCM_SAMPLES_PER_PKT;
-
-            bool isKeyframe = ((gTxPktCounter % KEYFRAME_INTERVAL) == 0);
-            if (isKeyframe) encState = {0, 0};      // reset predictor at keyframe boundary
-
+        uint8_t channel = (uint8_t)gChannelIdx;   // can't change while transmitting
+        for (uint16_t offset = 0; offset < samples; offset += ADPCM_SAMPLES_PER_PKT) {
+            // every packet carries the encoder state it starts from, so the receiver
+            // can decode each packet on its own (no periodic predictor resets needed)
             AdpcmState snapState = encState;
-            adpcm_encode_block(&pcmBuf[offset], adpcmOut, count, encState);
-
-            uint8_t bytes = (uint8_t)((count + 1) >> 1);
-            if (bytes > MAX_DATA_LEN) bytes = MAX_DATA_LEN;
+            adpcm_encode_block(&pcmBuf[offset], adpcmOut, ADPCM_SAMPLES_PER_PKT, encState);
 
             Packet pkt = {};
-            pkt.type      = isKeyframe ? PKT_KEYFRAME : PKT_AUDIO;
-            pkt.seq       = gTxSeq++;
+            pkt.typeLen   = pkt_make_typelen(PKT_AUDIO, ADPCM_BYTES_PER_PKT);
             pkt.nonce     = gTxNonce.fetch_add(1);
+            pkt.unit      = gUnitId;
             pkt.adpcmPred = snapState.pred;
             pkt.adpcmIdx  = snapState.idx;
-            pkt.dataLen   = bytes;
-            memcpy(pkt.data, adpcmOut, bytes);
-            pkt.appCrc    = crc8(pkt.data, bytes);      // CRC over plaintext
-#if RADIO_ENCRYPTION
-            crypto_xor(RADIO_KEY, pkt.nonce, channel, pkt.data, bytes);
-#endif
-            gTxPktCounter++;
+            memcpy(pkt.data, adpcmOut, ADPCM_BYTES_PER_PKT);
+            packet_seal(pkt, LINK_KEY, RADIO_ENCRYPTION, channel);   // encrypt + tag
 
             TxPacket tp;
             memcpy(tp.raw, &pkt, NRF_PAYLOAD_SIZE);
             queue_push(txQueue, tp);
-
-            offset += count;
         }
     }
 }
@@ -1352,12 +1388,17 @@ static void task_transmit(void *) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
-        // capture paces production at the mic rate, so just drain and send
-        if (xQueueReceive(txQueue, &tp, pdMS_TO_TICKS(10)) == pdTRUE) {
-            xSemaphoreTake(radioMutex, portMAX_DELAY);
+        // Dequeue under the radio mutex so a packet can never be in flight (and then
+        // written to a radio that already switched back to RX) when PTT is released:
+        // radio_set_tx(false) flushes whatever is left in txQueue itself.
+        bool sent = false;
+        xSemaphoreTake(radioMutex, portMAX_DELAY);
+        if (gTransmitting.load() && xQueueReceive(txQueue, &tp, 0) == pdTRUE) {
             radio.write(tp.raw, NRF_PAYLOAD_SIZE);
-            xSemaphoreGive(radioMutex);
+            sent = true;
         }
+        xSemaphoreGive(radioMutex);
+        if (!sent) vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
 
@@ -1367,6 +1408,7 @@ static void task_receive(void *) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
+        if (gRxReset.exchange(false)) rx_state_reset();
 
         xSemaphoreTake(radioMutex, portMAX_DELAY);
         bool avail = radio.available();
@@ -1375,81 +1417,102 @@ static void task_receive(void *) {
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
         }
-        Packet pkt;
+        Packet  pkt;
         radio.read(&pkt, NRF_PAYLOAD_SIZE);
-        gRssiLast.store(radio.testRPD() ? -60 : -90);   // nRF24 only gives a threshold, not true RSSI
+        bool    strong = radio.testRPD();       // nRF24 only gives a "> -64 dBm" flag, not true RSSI
+        uint8_t ch     = (uint8_t)gChannelIdx;  // channel the packet was received on (changes under this mutex)
         xSemaphoreGive(radioMutex);
 
-        if (pkt.type == PKT_END) {
-            gRxLastSeq       = 0xFF;
-            gRxFirstPacket   = true;
-            gLastDecodeState = {0, 0};
-            gPlaybackReady.store(false);
+        // authenticate (and decrypt) before trusting any field of the packet
+        if (!packet_open(pkt, LINK_KEY, RADIO_ENCRYPTION, ch)) {
+            gPktsRejected++;
             continue;
         }
+        if (ch != (uint8_t)gChannelIdx) continue;   // channel changed meanwhile: stale packet
 
-        if ((pkt.type != PKT_AUDIO && pkt.type != PKT_KEYFRAME) ||
-            pkt.dataLen == 0 || pkt.dataLen > MAX_DATA_LEN) continue;
-
-#if RADIO_ENCRYPTION
-        crypto_xor(RADIO_KEY, pkt.nonce, (uint8_t)gChannelIdx, pkt.data, pkt.dataLen);
-#endif
-        if (pkt.appCrc != crc8(pkt.data, pkt.dataLen)) {   // corrupt or wrong key
-            gPktsLost++;
-            gLostInWindow++;
-            continue;
-        }
-
-        if (pkt.type == PKT_KEYFRAME) {
-            gLastDecodeState = {pkt.adpcmPred, pkt.adpcmIdx};
-            gRxFirstPacket   = false;
-        }
-
-        bool gap = false;
-        if (gRxLastSeq != 0xFF) {
-            uint8_t expected = (uint8_t)(gRxLastSeq + 1);
-            uint8_t lost     = (uint8_t)(pkt.seq - expected);   // wraps correctly
-            if (lost > 0 && lost < 10) {
-                gPktsLost     += lost;
-                gLostInWindow += lost;
-                for (uint8_t l = 0; l < lost; l++) {
-                    RxFrame conceal = {};
-                    conceal.count     = ADPCM_SAMPLES_PER_PKT;
-                    conceal.gap       = (l == 0);
-                    conceal.concealed = true;
-                    adpcm_conceal_block(conceal.pcm, conceal.count, gLastDecodeState, 3);
-                    queue_push(rxQueue, conceal);
-                }
-                gap = true;
+        if (pkt_type(pkt) == PKT_END) {
+            gRxHaveSeq = false;
+            gDeempZ    = 0;
+            gSqActive  = false;
+            gSquelchOpen.store(false);
+            // let the jitter buffer play out what is queued instead of cutting the last words
+            if (uxQueueMessagesWaiting(rxQueue) > 0) {
+                gRxDrain.store(true);
+                gPlaybackReady.store(true);
+            } else {
+                gPlaybackReady.store(false);
             }
+            continue;
         }
 
-        gRxLastSeq = pkt.seq;
+        // ---- sequence tracking (32-bit nonce counter per talker) ----
+        bool     newStream = !gRxHaveSeq || pkt.unit != gRxUnit;
+        uint32_t lost      = 0;
+        if (!newStream) {
+            int32_t diff = (int32_t)(pkt.nonce - (gRxLastNonce + 1));
+            if (diff < 0 && diff > -MAX_SEQ_JUMP) continue;     // duplicate / reordered
+            if (diff >= 0 && diff <= MAX_SEQ_JUMP) lost = (uint32_t)diff;
+            else newStream = true;                              // talker rebooted / jumped
+        }
+        if (newStream) {
+            gDeempZ      = 0;
+            gLastDecoded = {0, 0};
+            gSqActive    = false;
+        }
+        gRxHaveSeq   = true;
+        gRxUnit      = pkt.unit;
+        gRxLastNonce = pkt.nonce;
+
         gPktsInWindow++;
         gPktsReceived++;
-
-        if (compute_energy(pkt.data, pkt.dataLen) >= (uint32_t)gSquelch) {
-            AdpcmState ds;
-            if (gRxFirstPacket || gap || pkt.type == PKT_KEYFRAME) {
-                ds             = {pkt.adpcmPred, pkt.adpcmIdx};
-                gRxFirstPacket = false;
-            } else {
-                ds = gLastDecodeState;
-            }
-
-            RxFrame frame = {};
-            frame.count     = (uint16_t)(pkt.dataLen * 2);
-            frame.gap       = gap;
-            frame.concealed = false;
-            adpcm_decode_block(pkt.data, frame.pcm, pkt.dataLen * 2, ds);
-            apply_deemphasis(frame.pcm, frame.count);
-            gLastDecodeState = ds;
-
-            queue_push(rxQueue, frame);
-
-            if (!gPlaybackReady.load() && uxQueueMessagesWaiting(rxQueue) >= (UBaseType_t)gJbTarget)
-                gPlaybackReady.store(true);
+        if (strong) gStrongInWindow++;
+        if (lost > 0) {
+            gPktsLost     += lost;
+            gLostInWindow += lost;
         }
+
+        // ---- squelch with hang time ----
+        uint8_t  len  = pkt_len(pkt);
+        uint32_t nowMs = millis();
+        if (compute_energy(pkt.data, len) >= (uint32_t)gSquelch) {
+            gSqActive     = true;
+            gSqLastLoudMs = nowMs;
+        } else if (gSqActive && (nowMs - gSqLastLoudMs) >= SQUELCH_HANG_MS) {
+            gSqActive = false;
+        }
+        gSquelchOpen.store(gSqActive);
+        if (!gSqActive) continue;      // nothing is lost by skipping: each packet carries its own ADPCM state
+
+        gRxDrain.store(false);
+
+        // conceal short gaps so the loss is a fade instead of a click
+        if (lost > 0) {
+            uint32_t n = (lost < MAX_CONCEAL_FRAMES) ? lost : MAX_CONCEAL_FRAMES;
+            for (uint32_t l = 0; l < n; l++) {
+                RxFrame conceal = {};
+                conceal.count     = ADPCM_SAMPLES_PER_PKT;
+                conceal.concealed = true;
+                adpcm_conceal_block(conceal.pcm, conceal.count, gLastDecoded, 3);
+                apply_deemphasis(conceal.pcm, conceal.count);
+                queue_push(rxQueue, conceal);
+            }
+        }
+
+        // The header state is authenticated, but clamp the index anyway.
+        AdpcmState ds = adpcm_sanitize(pkt.adpcmPred, pkt.adpcmIdx);
+
+        RxFrame frame = {};
+        frame.count     = (uint16_t)(len * 2);
+        frame.gap       = lost > 0;
+        frame.concealed = false;
+        adpcm_decode_block(pkt.data, frame.pcm, len, ds);
+        apply_deemphasis(frame.pcm, frame.count);
+        gLastDecoded = ds;
+
+        queue_push(rxQueue, frame);
+
+        if (!gPlaybackReady.load() && uxQueueMessagesWaiting(rxQueue) >= (UBaseType_t)gJbTarget)
+            gPlaybackReady.store(true);
     }
 }
 
@@ -1463,12 +1526,10 @@ static void task_playback(void *) {
             RxFrame sf;
             if (xQueueReceive(sidetoneQueue, &sf, pdMS_TO_TICKS(5)) == pdTRUE) {
                 uint8_t logVol = LOG_VOL_TABLE[(uint8_t)gVolume - VOLUME_MIN];
-                if (logVol != 0) {
-                    for (uint16_t i = 0; i < sf.count; i++) {
-                        // sidetone already attenuated by SIDETONE_SHIFT; >> 8 keeps it quiet
-                        int32_t s = ((int32_t)sf.pcm[i] * logVol) >> 8;
-                        sf.pcm[i] = (int16_t)((s > 32767) ? 32767 : (s < -32768) ? -32768 : s);
-                    }
+                for (uint16_t i = 0; i < sf.count; i++) {
+                    // sidetone already attenuated by SIDETONE_SHIFT; >> 8 keeps it quiet
+                    int32_t s = ((int32_t)sf.pcm[i] * logVol) >> 8;
+                    sf.pcm[i] = (int16_t)((s > 32767) ? 32767 : (s < -32768) ? -32768 : s);
                 }
                 size_t written = 0;
                 i2s_write(I2S_NUM_0, sf.pcm, sf.count * sizeof(int16_t), &written, pdMS_TO_TICKS(10));
@@ -1495,7 +1556,9 @@ static void task_playback(void *) {
         }
 
         if (xQueueReceive(rxQueue, &frame, pdMS_TO_TICKS(20)) != pdTRUE) {
-            gLastUnderflow = millis();
+            // Queue ran dry. That is only an underflow if audio was still expected:
+            // not after an END (drain finished) and not while the squelch is closed.
+            if (!gRxDrain.exchange(false) && gSquelchOpen.load()) gUnderflowEvent.store(true);
             gPlaybackReady.store(false);
             continue;
         }
@@ -1521,6 +1584,10 @@ static void task_playback(void *) {
 static void task_ui(void *) {
     uint32_t lastBat     = 0;
     uint32_t lastDisplay = 0;
+    uint32_t lastRejLog  = 0;
+    uint32_t lastRxSeen  = 0;
+    bool     lastTx      = false;
+    uint8_t  batLowReads = 0;
     bool     pttArmed    = false;   // ignore PTT until the pin reads released once
 
     while (true) {
@@ -1536,8 +1603,8 @@ static void task_ui(void *) {
         }
         if (ptt != gPttHeld.load()) {
             gPttHeld.store(ptt);
-            gLastActivity = now;
-            if (ptt && gMenu == MENU_SCAN) gMenu = MENU_NONE;   // PTT cancels scan
+            display_wake();
+            if (ptt && gMenu == MENU_SCAN) { gMenu = MENU_NONE; settings_mark_dirty(); }   // PTT cancels scan, staying on this channel
             if (!ptt) gTotLatched.store(false);                 // releasing PTT clears timeout
             request_tx_state();
         }
@@ -1561,6 +1628,12 @@ static void task_ui(void *) {
         if (gTotLatched.load() && !gPttHeld.load() && !gVoxActive.load())
             gTotLatched.store(false);
 
+        // wake the screen when TX starts/stops (VOX) or authenticated traffic arrives
+        bool txNow = gTransmitting.load();
+        if (txNow != lastTx) { lastTx = txNow; display_wake(); gDisplayDirty = true; }
+        uint32_t rxNow = gPktsReceived.load();
+        if (rxNow != lastRxSeen) { lastRxSeen = rxNow; display_wake(); }
+
         handle_menu_buttons();
         if (gMenu == MENU_SCAN) scan_step();
 
@@ -1568,7 +1641,9 @@ static void task_ui(void *) {
         update_jitter_buffer();
         update_audio_meter();
 
-        if (now - lastBat >= BAT_READ_MS) {
+        // Battery is sampled only while receiving/idle: the sag under TX load would
+        // read as a lower charge level.
+        if (!txNow && now - lastBat >= BAT_READ_MS) {
             lastBat     = now;
             float newV  = read_battery_voltage();
             gBatVoltage = (gBatVoltage == 0.0f) ? newV : (0.9f * gBatVoltage + 0.1f * newV);
@@ -1577,18 +1652,25 @@ static void task_ui(void *) {
             gBatWarning  = (gBatMv < BAT_LOW_MV);
             gBatCritical = (gBatMv < BAT_CRITICAL_MV);
             gDisplayDirty = true;
+
+            // protect the cell: shut down when it is really empty (not when no battery is fitted)
+            if (gBatMv > BAT_PRESENT_MV && gBatMv < BAT_SHUTDOWN_MV) {
+                if (++batLowReads >= BAT_SHUTDOWN_READS) battery_shutdown();
+            } else {
+                batLowReads = 0;
+            }
         }
 
         uint32_t idleMs = now - gLastActivity;
         if (!gDisplayOff && !gDisplayDimmed && idleMs >= DISPLAY_DIM_MS) {
             gDisplayDimmed = true;
-            display.ssd1306_command(0x81);
-            display.ssd1306_command(0x10);
+            oled_cmd(0x81);
+            oled_cmd(0x10);
         }
         if (!gDisplayOff && gDisplayDimmed && idleMs >= DISPLAY_OFF_MS) {
             gDisplayOff    = true;
             gDisplayDimmed = false;
-            display.ssd1306_command(0xAE);
+            oled_cmd(0xAE);
         }
 
         if (gBatCritical) gDisplayDirty = true;   // keep the icon blinking
@@ -1597,6 +1679,13 @@ static void task_ui(void *) {
             lastDisplay   = now;
             gDisplayDirty = false;
             update_display();
+        }
+
+        if (now - lastRejLog >= 5000) {
+            lastRejLog = now;
+            uint32_t rej = gPktsRejected.exchange(0);
+            if (rej) Serial.printf("[RX] %lu packets failed authentication (key/encryption/channel mismatch or interference)\n",
+                                   (unsigned long)rej);
         }
 
         settings_flush(now);
@@ -1608,9 +1697,12 @@ static void task_ui(void *) {
 
 void setup() {
     Serial.begin(115200);
-    Serial.printf("\n%s firmware v%s  (encryption=%d)\n", FW_NAME, FW_VERSION, RADIO_ENCRYPTION);
+    gUnitId = unit_id_from_mac();
+    Serial.printf("\n%s firmware v%s  (encryption=%d unit=%04x)\n", FW_NAME, FW_VERSION, RADIO_ENCRYPTION, gUnitId);
+    if (RADIO_ENCRYPTION && RADIO_KEY_IS_DEFAULT)
+        Serial.println("WARNING: using the public default RADIO_KEY - create include/secrets.h");
 
-    esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_12, ADC_WIDTH_BIT_12, 1100, &adcChars);
+    esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &adcChars);
     analogReadResolution(12);
     analogSetAttenuation(ADC_11db);
 
@@ -1621,7 +1713,9 @@ void setup() {
 
     Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
     Wire.setClock(400000);
-    display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+    if (!oled_begin()) Serial.println("OLED init failed - check wiring/address (continuing without display)");
+
+    draw_splash_screen();
 
     settings_load();
     radio_init();
@@ -1638,8 +1732,6 @@ void setup() {
     gLastActivity      = millis();
     gJbLastAdjust      = millis();
 
-    draw_main_screen();   // show channel/TX/RX screen immediately on boot
-
     txQueue       = xQueueCreate(TX_RING_PKTS, sizeof(TxPacket));
     rxQueue       = xQueueCreate(RX_RING_PKTS, sizeof(RxFrame));
     sidetoneQueue = xQueueCreate(4,            sizeof(RxFrame));
@@ -1650,10 +1742,14 @@ void setup() {
     configASSERT(sidetoneQueue);
     configASSERT(radioMutex);
 
+    // keep the splash readable (longer when the insecure default key is in use)
+    delay((RADIO_ENCRYPTION && RADIO_KEY_IS_DEFAULT) ? 2500 : 1200);
+    draw_main_screen();   // show channel/TX/RX screen before the tasks take over the display
+
     // cap/tx/rx on core 1 (radio-bound), play/ui on core 0 (audio DMA-bound)
-    xTaskCreatePinnedToCore(task_capture,  "cap",  4096, nullptr, 4, nullptr, 1);
+    xTaskCreatePinnedToCore(task_capture,  "cap",  6144, nullptr, 4, nullptr, 1);
     xTaskCreatePinnedToCore(task_transmit, "tx",   3072, nullptr, 5, nullptr, 1);
-    xTaskCreatePinnedToCore(task_receive,  "rx",   4096, nullptr, 5, nullptr, 1);
+    xTaskCreatePinnedToCore(task_receive,  "rx",   5120, nullptr, 5, nullptr, 1);
     xTaskCreatePinnedToCore(task_playback, "play", 3072, nullptr, 4, nullptr, 0);
     xTaskCreatePinnedToCore(task_ui,       "ui",   4096, nullptr, 2, nullptr, 0);
 

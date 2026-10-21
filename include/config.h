@@ -8,15 +8,23 @@
 //  All over-the-air format constants must match on BOTH units. Reflash together.
 // ============================================================================
 
-#define FW_VERSION          "2.0.0"
+#define FW_VERSION          "2.1.0"
 #define FW_NAME             "ESP32 WT"
 
+// ---- Display ---------------------------------------------------------------
+// 0 = SSD1306 controller, 1 = SH1106 controller (many "1.3 inch" 128x64 modules).
+// With the wrong setting an SH1106 shows a 2-pixel shifted / garbled picture.
+#define OLED_DRIVER_SH1106  0
+
 // ---- Pin map ---------------------------------------------------------------
-// NOTE (hardware): BTN_BACK (GPIO2) is an ESP32 boot strapping pin. Holding BACK
-// while powering on can change boot behaviour. PTT was moved off GPIO0 (BOOT
-// button / USB auto-reset line) to GPIO16 so a tethered USB port can no longer
-// hold it low and false-key TX. If you respin the PCB, also move BACK to a
-// non-strapping GPIO. See README "Hardware notes".
+// NOTE (hardware): several buttons sit on ESP32 boot strapping pins:
+//   GPIO2  (BACK)   - must be low/floating to enter download mode
+//   GPIO12 (DOWN)   - selects flash voltage; it must NOT be pulled HIGH at boot
+//                     (use the internal pull-up only, no external pull-up)
+//   GPIO15 (SELECT) - low at boot silences the boot log
+// PTT was moved off GPIO0 (BOOT button / USB auto-reset line) to GPIO16 so a
+// tethered USB port can no longer hold it low and false-key TX.
+// See README "Hardware notes".
 
 #define NRF_CE_PIN          4
 #define NRF_CSN_PIN         5
@@ -42,60 +50,79 @@
 #define BTN_SELECT_PIN      15
 #define BTN_PTT_PIN         16
 
+// Battery divider: 100k/100k halves the cell voltage. Put a ~100 nF capacitor
+// from the ADC pin to GND, otherwise the ESP32 ADC reads low and noisy through
+// this high-impedance divider.
 #define BAT_ADC_PIN         34
 #define BAT_R1              100000.0f
 #define BAT_R2              100000.0f
-#define BAT_VREF            3.3f
-#define BAT_ADC_MAX         4095.0f
 
 // ---- Channels --------------------------------------------------------------
-// CHANNEL_LIST holds the nRF24 RF channel register values (2400 + n MHz).
+// CHANNEL_LIST holds the nRF24 RF channel register values (RF = 2400 + n MHz).
+// All channels stay inside the 2400-2483.5 MHz ISM band with room for the 2 MHz
+// wide 2 Mbps signal, and are spaced 7 MHz apart.
 // CHANNEL_NAMES is optional free text shown in the UI (keep <= 10 chars).
-static const uint8_t  CHANNEL_LIST[] = {0,10,20,30,40,50,60,70,80,90,100};
-static const uint16_t CHANNEL_MHZ[]  = {2400,2410,2420,2430,2440,2450,2460,2470,2480,2490,2500};
+static const uint8_t  CHANNEL_LIST[] = {5,12,19,26,33,40,47,54,61,68,75};
 static const char * const CHANNEL_NAMES[] = {
-    "Calling","Ch 2","Ch 3","Ch 4","Ch 5","Ch 6","Ch 7","Ch 8","Ch 9","Ch 10","Emergency"
+    "Calling","Ch 2","Ch 3","Ch 4","Ch 5","Ch 6","Ch 7","Ch 8","Ch 9","Ch 10","Ch 11"
 };
 #define CHANNEL_COUNT       11
 #define DEFAULT_CHANNEL_IDX 0
+static_assert(sizeof(CHANNEL_LIST) / sizeof(CHANNEL_LIST[0]) == CHANNEL_COUNT, "CHANNEL_LIST length");
+static_assert(sizeof(CHANNEL_NAMES) / sizeof(CHANNEL_NAMES[0]) == CHANNEL_COUNT, "CHANNEL_NAMES length");
+static inline uint16_t channel_mhz(uint8_t idx) { return (uint16_t)(2400 + CHANNEL_LIST[idx]); }
 
 // ---- Radio link ------------------------------------------------------------
 #define NRF_PAYLOAD_SIZE    32
 #define NRF_PA_LEVEL        RF24_PA_MAX     // lower (e.g. RF24_PA_HIGH) if your 3V3 rail is weak
 #define NRF_DATA_RATE       RF24_2MBPS
-#define NRF_PIPE_ADDR       0xE8E8F0F0E1LL
+// Not the address used by the RF24 examples, so stray example sketches nearby
+// don't share your pipe. Must match on every unit.
+#define NRF_PIPE_ADDR       0xD2C3B4A596LL
 
 // ---- Microphone gain -------------------------------------------------------
-// The INMP441 outputs low amplitudes (~100-300 for normal speech at arm's
-// length). This left-shift is applied before the DSP chain and AGC so the AGC
-// operates on a well-conditioned signal. Each step doubles the level:
+// This left-shift is applied before the DSP chain and AGC so the AGC operates
+// on a well-conditioned signal. Each step doubles the level:
 //   0 = no boost  1 = 2x  2 = 4x  3 = 8x  4 = 16x
 // Start at 3 (8x). If the mic still clips your loud voice, reduce to 2.
 #define MIC_PREGAIN_SHIFT   3
 
 // ---- Audio / codec ---------------------------------------------------------
-// Packet wire layout (see Packet struct in main.cpp), 11-byte header:
-//   type(1) seq(1) nonce(4) adpcmPred(2) adpcmIdx(1) dataLen(1) appCrc(1)
-// leaving NRF_PAYLOAD_SIZE-11 = 21 data bytes => 42 ADPCM samples per packet.
+// Packet wire layout (see packet.h), 10-byte header + 4-byte tag:
+//   typeLen(1) nonce(4) unit(2) adpcmPred(2) adpcmIdx(1) | tag(4) | data
+// leaving 32-14 = 18 data bytes => 36 ADPCM samples per packet.
 // MIC_CAPTURE_SAMPLES is a clean multiple of ADPCM_SAMPLES_PER_PKT so every
-// transmitted packet is full (no tiny tail packets, no predictor churn).
+// transmitted packet is full (no tiny tail packets).
 #define SAMPLE_RATE             8000
-#define ADPCM_BYTES_PER_PKT     21
-#define ADPCM_SAMPLES_PER_PKT   42
-#define MIC_CAPTURE_SAMPLES     126     // 3 * ADPCM_SAMPLES_PER_PKT
+#define ADPCM_BYTES_PER_PKT     18
+#define ADPCM_SAMPLES_PER_PKT   36
+#define MIC_CAPTURE_SAMPLES     108     // 3 * ADPCM_SAMPLES_PER_PKT (13.5 ms)
 
 // ---- Over-the-air encryption ----------------------------------------------
-// 1 = encrypt audio payload with ChaCha20 keystream (privacy from casual
-// listeners on the same channel/address). 0 = clear audio.
-// BOTH units must use the SAME key and the SAME setting. CHANGE THIS KEY before
-// shipping — the default below is public and provides no security.
+// 1 = encrypt the audio payload with ChaCha20 (privacy from casual listeners on
+// the same channel/address). Packets are authenticated with Poly1305 either way.
+// 0 = clear audio (interoperates only with other builds that also use 0).
+// BOTH units must use the SAME key and the SAME setting.
+//
+// Put your own 256-bit key in include/secrets.h (see secrets.h.example; the file
+// is git-ignored). Without it the build falls back to the PUBLIC default key
+// below, which gives no security, and warns at compile time and on the splash.
 #define RADIO_ENCRYPTION    1
-static const uint8_t RADIO_KEY[32] = {
-    0x9e,0x37,0x79,0xb9,0x7f,0x4a,0x7c,0x15,
-    0xf3,0x9c,0xc0,0x60,0x5c,0xed,0xc8,0x34,
-    0x10,0x82,0x27,0x6b,0xf3,0xa2,0x72,0xd9,
-    0xe3,0xb2,0x67,0x12,0x95,0x0f,0x9c,0x4a
-};
+#if __has_include("secrets.h")
+  #include "secrets.h"
+  #define RADIO_KEY_IS_DEFAULT 0
+#else
+  #define RADIO_KEY_IS_DEFAULT 1
+  static const uint8_t RADIO_KEY[32] = {
+      0x9e,0x37,0x79,0xb9,0x7f,0x4a,0x7c,0x15,
+      0xf3,0x9c,0xc0,0x60,0x5c,0xed,0xc8,0x34,
+      0x10,0x82,0x27,0x6b,0xf3,0xa2,0x72,0xd9,
+      0xe3,0xb2,0x67,0x12,0x95,0x0f,0x9c,0x4a
+  };
+  #if RADIO_ENCRYPTION
+    #warning "Using the public default RADIO_KEY: create include/secrets.h (see secrets.h.example)"
+  #endif
+#endif
 
 // ---- Timing ----------------------------------------------------------------
 #define DEBOUNCE_MS         50
@@ -109,11 +136,14 @@ static const uint8_t RADIO_KEY[32] = {
 
 // ---- Squelch ---------------------------------------------------------------
 // Compared directly against compute_energy() (sum of squared ADPCM nibble
-// magnitudes over the packet, range ~0..2058). Linear; higher = harder to open.
-#define SQUELCH_DEFAULT     150
+// magnitudes over the packet, range 0..49 per nibble => 0..1764 for 36 samples).
+// Linear; higher = harder to open. Once open, the squelch stays open for
+// SQUELCH_HANG_MS so quiet syllables inside a transmission are not chopped out.
+#define SQUELCH_DEFAULT     130
 #define SQUELCH_MIN         0
-#define SQUELCH_MAX         2000
+#define SQUELCH_MAX         1700
 #define SQUELCH_STEP        50
+#define SQUELCH_HANG_MS     300
 
 // ---- Volume ----------------------------------------------------------------
 // 1..30 maps through LOG_VOL_TABLE (perceptual curve) in main.cpp.
@@ -127,7 +157,7 @@ static const uint8_t RADIO_KEY[32] = {
 #define VOX_ENABLE_DEFAULT  false
 #define VOX_OPEN_ENERGY     2500    // absolute mic-energy floor to start TX (mean-square/256)
 #define VOX_NOISE_RATIO     4       // ...and must also exceed the tracked noise floor by this factor
-#define VOX_ATTACK_FRAMES   3       // require this many consecutive loud frames (~47 ms) before keying
+#define VOX_ATTACK_FRAMES   3       // require this many consecutive loud frames (~40 ms) before keying
 #define VOX_HANG_MS         800     // keep transmitting this long after voice stops
 
 // ---- TX timeout (anti-stuck-PTT / channel hog) -----------------------------
@@ -136,6 +166,15 @@ static const uint8_t RADIO_KEY[32] = {
 // ---- Channel scan ----------------------------------------------------------
 #define SCAN_DWELL_MS       150     // listen time per channel while scanning
 
+// ---- Battery protection ----------------------------------------------------
+// Below BAT_SHUTDOWN_MV (filtered, measured while not transmitting) for
+// BAT_SHUTDOWN_READS consecutive readings the radio goes to deep sleep to protect
+// the LiPo. Readings below BAT_PRESENT_MV are treated as "no battery connected"
+// (e.g. USB-powered bench use) and ignored.
+#define BAT_SHUTDOWN_MV     3000
+#define BAT_PRESENT_MV      2000
+#define BAT_SHUTDOWN_READS  3
+
 // ---- LiPo discharge curve --------------------------------------------------
 static const struct { float v; uint8_t pct; } LIPO_CURVE[] = {
     {4.20f,100},{4.15f,95},{4.11f,90},{4.05f,85},{4.00f,80},
@@ -143,4 +182,4 @@ static const struct { float v; uint8_t pct; } LIPO_CURVE[] = {
     {3.70f,50}, {3.65f,45},{3.60f,40},{3.55f,35},{3.50f,30},
     {3.45f,25}, {3.40f,20},{3.30f,15},{3.20f,10},{3.10f,5},{3.00f,0}
 };
-#define LIPO_CURVE_LEN 21
+#define LIPO_CURVE_LEN ((int)(sizeof(LIPO_CURVE) / sizeof(LIPO_CURVE[0])))
