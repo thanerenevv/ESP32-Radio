@@ -1,289 +1,218 @@
 # ESP32 DIY Walkie-Talkie
 
-A DIY walkie-talkie built on the ESP32 microcontroller featuring real-time, half-duplex (push-to-talk) voice communication using NRF24L01 radio modules, ADPCM audio compression, optional ChaCha20 link encryption, and an OLED display interface.
+Push-to-talk voice between two or more ESP32 boards over nRF24L01+ radios. No phone, router or
+internet needed.
 
-## Features
+![Every screen of the user interface](docs/screens.png)
 
-- **Real-time Voice**: Half-duplex push-to-talk voice with ADPCM compression (4:1) and a packet-loss-concealing jitter buffer
-- **Encrypted Link** *(optional)*: ChaCha20 keystream encryption of the audio payload so casual listeners on the same channel can't eavesdrop (see [Security](#security))
-- **11 Channels** with editable names: 2400–2500 MHz
-- **Channel Scan**: hop the channel list and stop on the first active conversation
-- **VOX** *(optional)*: hands-free voice-activated transmit (best with a headset)
-- **TX Timeout**: automatically drops back to RX after 120 s of continuous transmit (anti-stuck-PTT / channel hog)
-- **Persistent Settings**: volume, squelch, channel and VOX are saved to NVS and restored on boot
-- **OLED Display**: 128x64 SH1106 with channel, battery, signal strength, scrolling menu, and a boot splash
-- **Battery Monitoring**: LiPo voltage, percentage (discharge-curve based) and low/critical warnings
-- **Signal Quality Indicator**: 4-bar strength from RSSI threshold + packet delivery rate
-- **FreeRTOS Multitasking**: dedicated tasks for capture, transmit, receive, playback, and UI across both cores
+- **Clear voice**: 8 kHz audio, automatic microphone level, background-noise gate, and lost
+  packets are filled in instead of heard as clicks
+- **11 channels** you can name, with a scanner that stops on the first conversation
+- **Encrypted** with your own key, and packets from anyone else are ignored
+- **Hands-free (VOX)** in three sensitivities
+- **Display** that shows who is talking, signal, battery and level meters, and sleeps when idle
+- **Hard to break**: recovers by itself if the radio module drops out, and stops after 2 minutes
+  if PTT gets stuck
 
-## Hardware Requirements
+> **Upgrading from 2.x?** Reflash every unit together. The packet format, data rate and channel
+> frequencies changed, so old and new firmware cannot hear each other. Saved settings start fresh.
 
-| Component | Description |
-|-----------|-------------|
-| ESP32 Dev Board | Any ESP32 development board |
-| NRF24L01+ | 2.4GHz radio module (PA/LNA version recommended for better range) |
-| SH1106 OLED | 128x64 I2C OLED display |
-| I2S Microphone | INMP441 or similar I2S MEMS microphone |
-| I2S Amplifier | MAX98357A or similar I2S DAC/amp |
-| Speaker | 4-8Ω speaker (match to amplifier) |
-| LiPo Battery | 3.7V LiPo cell |
-| Push Buttons | 5x momentary push buttons |
+## Parts
 
-## Wiring Guide
+| Part | Notes |
+|---|---|
+| ESP32 dev board | The original ESP32 (WROOM). On WROVER boards GPIO 16 is taken, so move PTT |
+| nRF24L01+ | A PA/LNA version with an antenna reaches further; an E01C-2G4M27D further still. Check the power limit where you live |
+| 128×64 I2C OLED | SSD1306 or SH1106, see [Display](#display) |
+| INMP441 | I2S microphone |
+| MAX98357A | I2S amplifier, with a 4-8 Ω speaker |
+| 5 push buttons | Each between its pin and GND |
+| LiPo cell, 2 × 100 kΩ | The resistors measure the battery |
+| 10-100 µF capacitor | Right across the radio's VCC and GND. Most "no range" problems are this |
 
-### NRF24L01 Radio Module
+## Wiring
 
-| NRF24L01 Pin | ESP32 GPIO | Description |
-|--------------|-----------|-------------|
-| VCC | 3.3V | Power (3.3V only!) |
-| GND | GND | Ground |
-| CE | GPIO 4 | Chip Enable |
-| CSN | GPIO 5 | SPI Chip Select |
-| SCK | GPIO 18 | SPI Clock |
-| MOSI | GPIO 23 | SPI Data In |
-| MISO | GPIO 19 | SPI Data Out |
+| Module | Pin | ESP32 |
+|---|---|---|
+| **nRF24L01+** | VCC / GND | **3.3 V only** / GND |
+| | CE | GPIO 4 |
+| | CSN | GPIO 5 |
+| | SCK | GPIO 18 |
+| | MOSI | GPIO 23 |
+| | MISO | GPIO 19 |
+| **OLED** | VCC / GND | 3.3 V / GND |
+| | SDA | GPIO 21 |
+| | SCL | GPIO 22 |
+| **MAX98357A** | VIN / GND | 5 V or 3.3 V / GND |
+| | BCLK | GPIO 26 |
+| | LRC | GPIO 25 |
+| | DIN | GPIO 27 |
+| **INMP441** | VDD / GND | 3.3 V / GND |
+| | SCK | GPIO 14 |
+| | WS | GPIO 33 |
+| | SD | GPIO 32 |
+| | L/R | **GND** |
+| **Buttons** | UP | GPIO 13 |
+| | DOWN | GPIO 12 |
+| | BACK | GPIO 2 |
+| | SELECT | GPIO 15 |
+| | PTT | GPIO 16 |
+| **Battery** | + through 100 kΩ, and 100 kΩ to GND | GPIO 34 |
 
-> **Note**: For better range, use an NRF24L01+PA/LNA module with external antenna. or even better, an E01C-2G4M27D for just 1.5$-2$ more.
+### Hardware notes
 
-### SH1106 OLED Display (I2C)
+- **GPIO 12 (DOWN)** must not have an external pull-up resistor. High at power-up selects the wrong
+  flash voltage and the board will not start. A plain button to GND is fine.
+- **GPIO 2 (BACK)** drives an LED on many boards. If BACK seems stuck, remove the LED or move the
+  button, for example to GPIO 17. Holding BACK at power-up is harmless; it matters only while
+  *flashing*, together with the BOOT button.
+- **GPIO 0** must stay free: it is the BOOT button, and USB adapters pull it low.
+- The INMP441 datasheet recommends a 100 kΩ resistor from SD to GND.
 
-| OLED Pin | ESP32 GPIO | Description |
-|----------|-----------|-------------|
-| VCC | 3.3V | Power |
-| GND | GND | Ground |
-| SCL | GPIO 22 | I2C Clock |
-| SDA | GPIO 21 | I2C Data |
+## Install
 
-I2C Address: `0x3C`
+1. Install [PlatformIO](https://platformio.org/).
+2. Make your own key. Copy `include/secrets.example.h` to `include/secrets.h` and follow the comment
+   in it. Use the same file for every unit. Git ignores it, so it stays private.
+3. Plug in a board and run:
 
-### I2S Speaker Amplifier (MAX98357A)
-
-| Amplifier Pin | ESP32 GPIO | Description |
-|---------------|-----------|-------------|
-| VCC | 5V or 3.3V | Power (check module specs) |
-| GND | GND | Ground |
-| BCLK | GPIO 26 | Bit Clock |
-| LRC | GPIO 25 | Word Select / LR Clock |
-| DIN | GPIO 27 | Data Input |
-
-### I2S Microphone (INMP441)
-
-| Microphone Pin | ESP32 GPIO | Description |
-|----------------|-----------|-------------|
-| VDD | 3.3V | Power |
-| GND | GND | Ground |
-| SCK | GPIO 14 | Serial Clock |
-| WS | GPIO 33 | Word Select |
-| SD | GPIO 32 | Serial Data |
-| L/R | GND | Left channel (or VDD for right) |
-
-### Push Buttons
-
-All buttons are active LOW (connect to GND when pressed).
-
-| Button | ESP32 GPIO | Function |
-|--------|-----------|----------|
-| UP | GPIO 13 | Navigate up / Increase value |
-| DOWN | GPIO 12 | Navigate down / Decrease value |
-| BACK | GPIO 2 | Go back / Exit menu |
-| SELECT | GPIO 15 | Enter menu / Confirm selection |
-| PTT | GPIO 16 | Push-to-Talk (hold to transmit) |
-
-### Battery Monitoring
-
-Uses a voltage divider to measure LiPo battery voltage.
-
-| Component | Connection |
-|-----------|------------|
-| ADC Input | GPIO 34 |
-| R1 | 100kΩ (Battery+ to ADC) |
-| R2 | 100kΩ (ADC to GND) |
-
-```
-Battery+ ──[R1 100kΩ]──┬──[R2 100kΩ]── GND
-                       │
-                    GPIO 34 (ADC)
-```
-
-This divider gives a 2:1 ratio, allowing measurement of up to ~6.6V with 3.3V ADC reference.
-
-## Software Setup
-
-### Prerequisites
-
-- [PlatformIO](https://platformio.org/) installed
-- ESP32 board support package
-
-### Installation
-
-1. Clone the repository:
-   ```bash
-   git clone <repository-url>
-   cd diyradioesp32
-   ```
-
-2. Build and flash:
    ```bash
    pio run -t upload
    ```
 
-3. Monitor serial output (optional):
-   ```bash
-   pio device monitor
-   ```
+`pio device monitor` shows the log. Without a key of your own everything works, but with the public
+example key: the About page says "Example key!".
 
-### Configuration
+## Use
 
-Edit `include/config.h` to customize:
+| Button | On the home screen | In a menu |
+|---|---|---|
+| **PTT** | Hold to talk | Hold to talk |
+| **UP / DOWN** | Change channel | Move, or change the value |
+| **SELECT** | Open the menu | Choose |
+| **BACK** | Quick volume | Go back |
 
-- **Encryption**: `RADIO_ENCRYPTION` (on/off) and `RADIO_KEY` (256-bit pre-shared key — **change it**)
-- **Radio Settings**: Channel list, channel names, PA level, data rate, pipe address
-- **Audio Settings**: Sample rate (8000 Hz default), ADPCM packet sizing
-- **VOX**: `VOX_ENABLE_DEFAULT`, `VOX_OPEN_ENERGY`, `VOX_HANG_MS`
-- **TX Timeout**: `TOT_MS` (set `0` to disable)
-- **Pin Assignments**: All GPIO pins can be remapped (mind the strapping-pin note above)
-- **Default Values**: Volume (1–30), squelch (0–2000), default channel
+Hold UP or DOWN to keep going. The first press on a dark screen only wakes it; PTT always works.
 
-## Usage
+| Menu | |
+|---|---|
+| Channel | 1-11 |
+| Volume | 0-30, 0 is silent |
+| Squelch | 0-9, mutes background noise from the other side. 0 is off |
+| VOX | Off, Low, Med, High. Talk without PTT. Best with a headset |
+| Scan | Steps through the channels and stays on the first one with speech |
+| End beep | Beeps when the other side is done |
+| Hear myself | Your own voice while talking. Use with a headset: an open speaker may howl |
+| Speaker test | Steady tone; UP / DOWN sets the volume |
+| About | Battery, packets received and lost, encryption |
 
-### Basic Operation
+Each unit has a fixed four-character ID, shown at the bottom right of its home screen. While
+somebody talks, their ID is shown there instead. If two people talk at once, you hear whoever
+started first.
 
-1. Power on the device
-2. The display shows current channel, battery status, and RX mode
-3. Hold the **PTT** button to transmit (TX indicator shows)
-4. Release PTT to receive
+Settings save themselves.
 
-### Menu Navigation
+## Settings in the code
 
-1. Press **SELECT** to enter the main menu
-2. Use **UP/DOWN** to navigate between options:
-   - **Volume**: Adjust speaker volume (1-30)
-   - **Squelch**: Set signal threshold (0-2000)
-   - **Channel**: Select radio channel (1-11)
-   - **Scan**: Sweep all channels and stop on the first active conversation (**BACK** to stop)
-   - **VOX**: Toggle hands-free voice-activated transmit on/off
-   - **Back**: Exit menu
-3. Press **SELECT** to enter a submenu
-4. Use **UP/DOWN** to adjust values (hold to repeat)
-5. Press **BACK** to return to previous menu
+Everything worth changing is in [`include/config.h`](include/config.h). Items marked `[LINK]` must
+match on every unit.
 
-All settings (volume, squelch, channel, VOX) are saved to NVS automatically a few
-seconds after the last change and restored on the next power-up.
+### Display
 
-### Channel Frequencies
+The chip cannot be detected. 0.96" modules are usually SSD1306 (the default), 1.3" ones usually
+SH1106. If the picture is shifted with random dots along one edge, set the other one:
 
-| Channel | Frequency (MHz) |
-|---------|-----------------|
-| 1 | 2400 |
-| 2 | 2410 |
-| 3 | 2420 |
-| 4 | 2430 |
-| 5 | 2440 |
-| 6 | 2450 |
-| 7 | 2460 |
-| 8 | 2470 |
-| 9 | 2480 |
-| 10 | 2490 |
-| 11 | 2500 |
-
-## Technical Details
-
-### Audio Processing
-
-- **Sample Rate**: 8000 Hz (suitable for voice)
-- **Compression**: ADPCM (Adaptive Differential Pulse Code Modulation)
-- **Compression Ratio**: 4:1 (16-bit to 4-bit)
-- **Effective Bitrate**: 32 kbps
-
-### Radio Protocol
-
-- **Data Rate**: 2 Mbps
-- **Payload Size**: 32 bytes per packet (fixed)
-- **Link CRC**: 16-bit (nRF24 hardware)
-- **Auto-Ack**: Disabled — audio is broadcast one-to-many with no per-packet retries; lost packets are concealed at the receiver
-- **App CRC**: 8-bit over the (plaintext) audio payload, used for corruption / wrong-key detection
-
-### Packet Structure (11-byte header + 21 data bytes)
-
-```
-| Type (1B) | Seq (1B) | Nonce (4B) | ADPCM Pred (2B) | ADPCM Idx (1B) | Len (1B) | CRC (1B) | Data (21B) |
+```c
+#define OLED_DRIVER   OLED_SH1106
 ```
 
-- **Nonce**: per-packet monotonic counter (clear). Doubles as the ChaCha20 nonce, so every packet is independently decryptable — packet loss never desyncs the cipher. Persisted to NVS so reboots don't reuse keystream.
-- **Data**: 21 ADPCM bytes = 42 samples/packet. Encrypted in place when `RADIO_ENCRYPTION = 1`.
+### Channels
 
-### FreeRTOS Tasks
+| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2402 | 2410 | 2418 | 2426 | 2434 | 2442 | 2450 | 2458 | 2466 | 2474 | 2480 MHz |
 
-| Task | Priority | Core | Function |
-|------|----------|------|----------|
-| capture | 4 | 1 | Microphone capture, DSP, ADPCM encoding, VOX detection |
-| transmit | 5 | 1 | Radio transmission |
-| receive | 5 | 1 | Radio reception, decryption & decoding |
-| playback | 4 | 0 | I2S audio playback (RX audio + TX sidetone) |
-| ui | 2 | 0 | Display, buttons, battery, scan, settings persistence |
-
-## Security
-
-When `RADIO_ENCRYPTION` is `1` (default) in `include/config.h`, the audio payload of
-every packet is encrypted with a **ChaCha20** keystream keyed by a 256-bit pre-shared
-key (`RADIO_KEY`) and the per-packet nonce. This keeps the audio unintelligible to a
-casual listener with another nRF24 on the same channel and address.
-
-> **Change `RADIO_KEY` before shipping or relying on privacy.** The default key in the
-> repo is public and provides no security. Every unit that needs to talk to each other
-> must share the **same key** and the **same `RADIO_ENCRYPTION` setting**.
-
-Scope and limits (be honest with your users):
-
-- This is **confidentiality only**, not authenticated encryption. The 8-bit app CRC
-  gives ~1/256 wrong-key/tamper rejection, not a real MAC — a determined attacker could
-  still inject or replay packets.
-- The nonce space is 32-bit and persisted across reboots to avoid keystream reuse.
-- `adpcmPred`/`adpcmIdx` and headers are sent in clear (predictor state, not speech).
-
-Set `RADIO_ENCRYPTION` to `0` for an open (unencrypted) link that interoperates with
-plain builds.
-
-## Hardware notes
-
-- **Strapping pins**: `BTN_BACK` is on **GPIO2**, an ESP32 boot-strapping pin — holding
-  **BACK** while powering on can change boot behaviour. `BTN_PTT` was moved off **GPIO0**
-  (the BOOT button, which is tied to the USB auto-reset line and can be held low by a
-  tethered serial port, false-keying TX) to **GPIO16**. If you respin the PCB, also move
-  BACK to a non-strapping GPIO (e.g. 17).
-- **NRF24L01 power**: the PA/LNA modules draw large current spikes. Use a solid 3.3 V
-  supply with a 10–100 µF cap across the module's VCC/GND, or you'll see brown-out
-  resets and corrupt packets. Lower `NRF_PA_LEVEL` if your rail is weak.
+All are inside the 2400-2483.5 MHz licence-free band. The build fails if you enter one that is not.
+Wi-Fi shares this band, so if reception is poor, try the other end of the list.
 
 ## Troubleshooting
 
-### No Audio Output
-- Check I2S connections (BCLK, WCLK, DATA)
-- Verify speaker connection to amplifier
-- Check volume setting (increase from menu)
+| Problem | Try |
+|---|---|
+| "No radio module" | Wiring of the nRF24, and 3.3 V under load. It retries every second |
+| Units do not hear each other | Same firmware version, channel and key on both |
+| Choppy or short range | Capacitor on the radio, a different channel, `NRF_PA_LEVEL RF24_PA_HIGH` if the supply is weak, or `RF24_250KBPS` on all units |
+| No sound | Volume, then Menu → Speaker test |
+| Others cannot hear you | Does the meter move while you talk? If not: microphone wiring, and L/R to GND |
+| Voice distorts | Lower `MIC_GAIN_DB` |
+| VOX does not trigger, or triggers by itself | Higher or lower VOX setting |
+| Blank display | Address `0x3C` or `0x3D` (`OLED_ADDR`), SDA and SCL |
+| About says "Power: USB" on battery | Nothing above 2.5 V on GPIO 34: check the two resistors |
 
-### Cannot Transmit/Receive
-- Verify NRF24L01 connections
-- Ensure both units are on same channel
-- Ensure both units have the **same `RADIO_KEY` and `RADIO_ENCRYPTION` setting** (a mismatch decodes as constant packet loss / silence)
-- Check power supply (NRF24L01 needs stable 3.3V)
+## How it works
 
-### Won't Boot / Stuck in Download Mode
-- Don't hold **BACK** (GPIO2) while powering on — it's a strapping pin (see [Hardware notes](#hardware-notes))
+```
+mic task ──txQueue──▶ radio task ──speakerQueue──▶ speaker task
+                          ▲                             ▲
+                          └────── Shared (app.h) ── ui task
+```
 
-### Display Not Working
-- Verify I2C connections (SDA, SCL)
-- Check I2C address (try 0x3C or 0x3D)
-- Ensure display has proper power
+Each peripheral belongs to exactly one task, so there are no locks.
 
-### Poor Range
-- Use NRF24L01+PA/LNA with external antenna
-- Lower PA level if power supply is limited
-- Check for 2.4GHz interference (WiFi, Bluetooth)
+| Task | Core | Priority | Owns |
+|---|---|---|---|
+| radio | 1 | 6 | nRF24, encryption, deciding whom to listen to |
+| mic | 1 | 5 | Microphone, filters, gain, VOX, encoding |
+| speaker | 0 | 5 | Jitter buffer, loss concealment, squelch, amplifier |
+| ui | 0 | 2 | Display, buttons, battery, saved settings |
+
+| Path | |
+|---|---|
+| `lib/wt_core/` | All logic without hardware: codec, encryption, audio processing, menus. Tested on a PC |
+| `src/` | The four tasks, and `screens.cpp`, which draws everything |
+| `test/` | Unit tests |
+| `tools/ui_preview/` | Draws the picture at the top of this page with the real drawing code |
+
+```bash
+pio test -e native                    # unit tests, no board needed
+python3 tools/ui_preview/preview.py   # redraw docs/screens.png after changing a screen
+```
+
+### Radio format
+
+One packet carries 5 ms of voice: 40 samples at 8 kHz as 4-bit IMA ADPCM. nRF24 at 1 Mbps, 16-bit
+CRC, no acknowledgements, so any number of units can listen.
+
+| Bytes | 1 | 2 | 4 | 1 + 2 | 20 | 2 |
+|---|---|---|---|---|---|---|
+| | version, type | sender ID | counter | decoder state | voice | tag |
+| | | | | encrypted | encrypted | |
+
+Every packet carries the decoder state, so it can be played whatever was lost before it.
+
+### Security
+
+Voice is encrypted with ChaCha20. The sender ID, counter, channel and packet type all go into the
+nonce, and the counter is reserved in flash before use, so the same keystream is not used twice, even
+after a power cut. A SipHash tag rejects altered packets and packets made with another key.
+
+Know the limits:
+
+- The tag is 16 bits, because a packet holds only 32 bytes. One forged packet in 65,536 gets through,
+  which would be 5 ms of noise.
+- Somebody can record packets and play them back later.
+- Sender IDs and the fact that you are talking are visible to anyone. So is jamming.
+- If two of your units ever show the same ID (1 in 65,536), do not use them together: they would share
+  keystreams.
+- Everyone with the key can listen. There is one key for the group.
+- Erasing the whole flash restarts the counter at a random place. Change the key if you do that often.
+
+Good enough for keeping neighbours out, not for anything where being overheard is dangerous.
 
 ## Acknowledgments
 
-- [RF24 Library](https://github.com/nRF24/RF24) - NRF24L01 driver
-- [Adafruit SH110X](https://github.com/adafruit/Adafruit_SH110X) - OLED display driver
-- [Adafruit GFX](https://github.com/adafruit/Adafruit-GFX-Library) - Graphics library
-# test
+- [RF24](https://github.com/nRF24/RF24), the nRF24L01+ driver
+- [U8g2](https://github.com/olikraus/u8g2), display driver and fonts
+- ChaCha20 follows [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439)
+
+MIT licence, see [LICENSE](LICENSE).

@@ -1,0 +1,36 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - run: pip install platformio
+      - run: pio test -e native
+
+  firmware:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flags: ["", "-DOLED_DRIVER=OLED_SH1106", "-DRADIO_ENCRYPTION=0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - run: pip install platformio
+      - run: pio run
+        env:
+          PLATFORMIO_BUILD_FLAGS: ${{ matrix.flags }}
+      - run: python3 tools/ui_preview/preview.py   # the screens must also draw on a PC

@@ -1,0 +1,8 @@
+{
+  "name": "wt_core",
+  "version": "3.0.0",
+  "description": "Walkie-talkie logic with no Arduino or ESP-IDF dependency, so it also builds and runs on a PC for the unit tests.",
+  "frameworks": "*",
+  "platforms": "*",
+  "build": { "flags": "-std=gnu++17" }
+}
