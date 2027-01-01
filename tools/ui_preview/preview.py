@@ -27,7 +27,7 @@ def build_and_run(u8g2):
         exe = os.path.join(tmp, "render")
         core = os.path.join(ROOT, "lib", "wt_core", "src")
         subprocess.check_call(
-            ["c++", "-std=gnu++17", "-Wall", "-Wextra", "-Wl,--gc-sections", "-I" + clib, "-I" + core,
+            ["c++", "-std=gnu++17", "-Wall", "-Wextra", "-Wl,--gc-sections", "-I" + os.path.join(u8g2, "src"), "-I" + core,
              "-I" + os.path.join(ROOT, "src"), "-I" + os.path.join(ROOT, "include"),
              os.path.join(ROOT, "tools", "ui_preview", "render.cpp"), os.path.join(ROOT, "src", "screens.cpp"),
              os.path.join(core, "wt_dsp.cpp")] + glob.glob(os.path.join(tmp, "*.o")) + ["-o", exe])

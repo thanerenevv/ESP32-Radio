@@ -33,3 +33,4 @@ jobs:
       - run: pio run
         env:
           PLATFORMIO_BUILD_FLAGS: ${{ matrix.flags }}
+      - run: python3 tools/ui_preview/preview.py   # the screens must also draw on a PC

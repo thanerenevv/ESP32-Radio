@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-#include <u8g2.h>
+#include <clib/u8g2.h>
 #include "wt_ui.h"
 
 // Everything the display shows. Drawing is a pure function of this struct: no globals, no
