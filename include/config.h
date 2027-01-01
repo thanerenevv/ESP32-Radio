@@ -1,146 +1,102 @@
 #pragma once
-#include <Arduino.h>
-#include <RF24.h>   // for RF24_PA_* / RF24_*MBPS enums used below
+#include <stdint.h>
 
 // ============================================================================
-//  ESP32 Walkie-Talkie — build configuration
-//  Target: ESP32 (classic, dual-core) on the esp32dev board, Arduino framework.
-//  All over-the-air format constants must match on BOTH units. Reflash together.
+//  Everything you may want to change lives here.
+//  Items marked [LINK] must be the same on every unit: reflash them together.
 // ============================================================================
 
-#define FW_VERSION          "2.0.0"
-#define FW_NAME             "ESP32 WT"
+#define FW_VERSION "3.0.0"
 
-// ---- Pin map ---------------------------------------------------------------
-// NOTE (hardware): BTN_BACK (GPIO2) is an ESP32 boot strapping pin. Holding BACK
-// while powering on can change boot behaviour. PTT was moved off GPIO0 (BOOT
-// button / USB auto-reset line) to GPIO16 so a tethered USB port can no longer
-// hold it low and false-key TX. If you respin the PCB, also move BACK to a
-// non-strapping GPIO. See README "Hardware notes".
+// ---- Display ---------------------------------------------------------------
+// 0.96" modules are usually SSD1306, 1.3" ones usually SH1106, whatever the shop says.
+// Wrong choice = shifted picture with a strip of random dots at the edge.
+#define OLED_SSD1306  1
+#define OLED_SH1106   2
+#ifndef OLED_DRIVER
+#define OLED_DRIVER   OLED_SSD1306
+#endif
+#define OLED_ADDR     0x3C
+#define OLED_DIM_MS   15000     // dim after this long without a button press or a call
+#define OLED_OFF_MS   30000     // ...and switch off; 0 = never
 
-#define NRF_CE_PIN          4
-#define NRF_CSN_PIN         5
-#define NRF_SCK_PIN         18
-#define NRF_MOSI_PIN        23
-#define NRF_MISO_PIN        19
+// ---- Pins ------------------------------------------------------------------
+// See "Hardware notes" in the README before moving any of these.
+#define NRF_CE_PIN      4
+#define NRF_CSN_PIN     5
+#define NRF_SCK_PIN     18
+#define NRF_MOSI_PIN    23
+#define NRF_MISO_PIN    19
 
-#define OLED_SDA_PIN        21
-#define OLED_SCL_PIN        22
-#define OLED_ADDR           0x3C
+#define OLED_SDA_PIN    21
+#define OLED_SCL_PIN    22
 
-#define I2S_BCLK_PIN        26
-#define I2S_WCLK_PIN        25
-#define I2S_DATA_PIN        27
+#define SPK_BCLK_PIN    26
+#define SPK_WS_PIN      25
+#define SPK_DATA_PIN    27
 
-#define I2S_MIC_SD_PIN      32
-#define I2S_MIC_WS_PIN      33
-#define I2S_MIC_SCK_PIN     14
+#define MIC_SD_PIN      32
+#define MIC_WS_PIN      33
+#define MIC_SCK_PIN     14
 
-#define BTN_UP_PIN          13
-#define BTN_DOWN_PIN        12
-#define BTN_BACK_PIN        2
-#define BTN_SELECT_PIN      15
-#define BTN_PTT_PIN         16
+#define BTN_UP_PIN      13
+#define BTN_DOWN_PIN    12
+#define BTN_BACK_PIN    2
+#define BTN_SELECT_PIN  15
+#define BTN_PTT_PIN     16
 
-#define BAT_ADC_PIN         34
-#define BAT_R1              100000.0f
-#define BAT_R2              100000.0f
-#define BAT_VREF            3.3f
-#define BAT_ADC_MAX         4095.0f
+#define BAT_ADC_PIN     34
+#define BAT_R1          100000   // battery + to ADC pin
+#define BAT_R2          100000   // ADC pin to GND
 
-// ---- Channels --------------------------------------------------------------
-// CHANNEL_LIST holds the nRF24 RF channel register values (2400 + n MHz).
-// CHANNEL_NAMES is optional free text shown in the UI (keep <= 10 chars).
-static const uint8_t  CHANNEL_LIST[] = {0,10,20,30,40,50,60,70,80,90,100};
-static const uint16_t CHANNEL_MHZ[]  = {2400,2410,2420,2430,2440,2450,2460,2470,2480,2490,2500};
-static const char * const CHANNEL_NAMES[] = {
-    "Calling","Ch 2","Ch 3","Ch 4","Ch 5","Ch 6","Ch 7","Ch 8","Ch 9","Ch 10","Emergency"
+// ---- Channels [LINK] -------------------------------------------------------
+// rf = MHz above 2400. Only 2402..2482 keeps the whole signal inside the 2400-2483.5 MHz
+// licence-free band. Names are shown on screen, at most 10 characters.
+struct ChannelDef { uint8_t rf; const char *name; };
+static constexpr ChannelDef CHANNELS[] = {
+    { 2, "Calling"}, {10, "Ch 2"}, {18, "Ch 3"}, {26, "Ch 4"}, {34, "Ch 5"}, {42, "Ch 6"},
+    {50, "Ch 7"},    {58, "Ch 8"}, {66, "Ch 9"}, {74, "Ch 10"}, {80, "Emergency"},
 };
-#define CHANNEL_COUNT       11
-#define DEFAULT_CHANNEL_IDX 0
+static constexpr int CHANNEL_COUNT = sizeof(CHANNELS) / sizeof(CHANNELS[0]);
 
-// ---- Radio link ------------------------------------------------------------
-#define NRF_PAYLOAD_SIZE    32
-#define NRF_PA_LEVEL        RF24_PA_MAX     // lower (e.g. RF24_PA_HIGH) if your 3V3 rail is weak
-#define NRF_DATA_RATE       RF24_2MBPS
-#define NRF_PIPE_ADDR       0xE8E8F0F0E1LL
+constexpr bool channelsInBand() {
+    for (const ChannelDef &c : CHANNELS) if (c.rf < 2 || c.rf > 82) return false;
+    return true;
+}
+static_assert(channelsInBand(), "a channel is outside the 2402-2482 MHz range");
 
-// ---- Microphone gain -------------------------------------------------------
-// The INMP441 outputs low amplitudes (~100-300 for normal speech at arm's
-// length). This left-shift is applied before the DSP chain and AGC so the AGC
-// operates on a well-conditioned signal. Each step doubles the level:
-//   0 = no boost  1 = 2x  2 = 4x  3 = 8x  4 = 16x
-// Start at 3 (8x). If the mic still clips your loud voice, reduce to 2.
-#define MIC_PREGAIN_SHIFT   3
+// ---- Radio [LINK] ----------------------------------------------------------
+// Slower reaches further: RF24_250KBPS hears signals about 9 dB weaker than RF24_1MBPS,
+// but needs genuine nRF24L01+ chips and is more exposed to Wi-Fi interference.
+#define NRF_DATA_RATE   RF24_1MBPS
+#define NRF_ADDRESS     {0xE1, 0xF0, 0xF0, 0xE8, 0xE8}
+// Not [LINK]. Try RF24_PA_HIGH or RF24_PA_LOW if the 3.3 V supply is weak.
+#define NRF_PA_LEVEL    RF24_PA_MAX
 
-// ---- Audio / codec ---------------------------------------------------------
-// Packet wire layout (see Packet struct in main.cpp), 11-byte header:
-//   type(1) seq(1) nonce(4) adpcmPred(2) adpcmIdx(1) dataLen(1) appCrc(1)
-// leaving NRF_PAYLOAD_SIZE-11 = 21 data bytes => 42 ADPCM samples per packet.
-// MIC_CAPTURE_SAMPLES is a clean multiple of ADPCM_SAMPLES_PER_PKT so every
-// transmitted packet is full (no tiny tail packets, no predictor churn).
-#define SAMPLE_RATE             8000
-#define ADPCM_BYTES_PER_PKT     21
-#define ADPCM_SAMPLES_PER_PKT   42
-#define MIC_CAPTURE_SAMPLES     126     // 3 * ADPCM_SAMPLES_PER_PKT
-
-// ---- Over-the-air encryption ----------------------------------------------
-// 1 = encrypt audio payload with ChaCha20 keystream (privacy from casual
-// listeners on the same channel/address). 0 = clear audio.
-// BOTH units must use the SAME key and the SAME setting. CHANGE THIS KEY before
-// shipping — the default below is public and provides no security.
-#define RADIO_ENCRYPTION    1
-static const uint8_t RADIO_KEY[32] = {
-    0x9e,0x37,0x79,0xb9,0x7f,0x4a,0x7c,0x15,
-    0xf3,0x9c,0xc0,0x60,0x5c,0xed,0xc8,0x34,
-    0x10,0x82,0x27,0x6b,0xf3,0xa2,0x72,0xd9,
-    0xe3,0xb2,0x67,0x12,0x95,0x0f,0x9c,0x4a
+// ---- Encryption [LINK] -----------------------------------------------------
+// 1 = encrypted, 0 = clear audio. Put your own key in include/secrets.h (copy
+// secrets.example.h); that file is not committed. The key below is public.
+#ifndef RADIO_ENCRYPTION
+#define RADIO_ENCRYPTION 1
+#endif
+#if __has_include("secrets.h")
+#include "secrets.h"
+constexpr bool keyIsSet() {
+    for (uint8_t b : RADIO_KEY) if (b) return true;
+    return false;
+}
+static_assert(keyIsSet(), "include/secrets.h still holds the all-zero example key");
+#else
+#define RADIO_KEY_IS_PUBLIC 1
+static constexpr uint8_t RADIO_KEY[32] = {
+    0x9e,0x37,0x79,0xb9,0x7f,0x4a,0x7c,0x15,0xf3,0x9c,0xc0,0x60,0x5c,0xed,0xc8,0x34,
+    0x10,0x82,0x27,0x6b,0xf3,0xa2,0x72,0xd9,0xe3,0xb2,0x67,0x12,0x95,0x0f,0x9c,0x4a
 };
+#endif
 
-// ---- Timing ----------------------------------------------------------------
-#define DEBOUNCE_MS         50
-#define BAT_READ_MS         8000
-#define DISPLAY_UPDATE_MS   150
-#define SIGNAL_WINDOW_MS    2000
+// ---- Audio -----------------------------------------------------------------
+#define MIC_GAIN_DB     24.0f   // before the automatic gain; lower it if loud voices distort
+#define SIDETONE_DB     -15.0f  // your own voice in the speaker, relative to the volume
 
-// ---- Queues ----------------------------------------------------------------
-#define RX_RING_PKTS        16
-#define TX_RING_PKTS        16
-
-// ---- Squelch ---------------------------------------------------------------
-// Compared directly against compute_energy() (sum of squared ADPCM nibble
-// magnitudes over the packet, range ~0..2058). Linear; higher = harder to open.
-#define SQUELCH_DEFAULT     150
-#define SQUELCH_MIN         0
-#define SQUELCH_MAX         2000
-#define SQUELCH_STEP        50
-
-// ---- Volume ----------------------------------------------------------------
-// 1..30 maps through LOG_VOL_TABLE (perceptual curve) in main.cpp.
-#define VOLUME_DEFAULT      18
-#define VOLUME_MIN          1
-#define VOLUME_MAX          30
-
-// ---- VOX (voice-activated transmit) ---------------------------------------
-// Off by default. WARNING: with an open speaker this is feedback-prone; VOX is
-// best with a headset. Energy is mean-square/256 of mic PCM (matches noise gate).
-#define VOX_ENABLE_DEFAULT  false
-#define VOX_OPEN_ENERGY     2500    // absolute mic-energy floor to start TX (mean-square/256)
-#define VOX_NOISE_RATIO     4       // ...and must also exceed the tracked noise floor by this factor
-#define VOX_ATTACK_FRAMES   3       // require this many consecutive loud frames (~47 ms) before keying
-#define VOX_HANG_MS         800     // keep transmitting this long after voice stops
-
-// ---- TX timeout (anti-stuck-PTT / channel hog) -----------------------------
-#define TOT_MS              120000  // force RX after 120 s of continuous TX (0 = disabled)
-
-// ---- Channel scan ----------------------------------------------------------
-#define SCAN_DWELL_MS       150     // listen time per channel while scanning
-
-// ---- LiPo discharge curve --------------------------------------------------
-static const struct { float v; uint8_t pct; } LIPO_CURVE[] = {
-    {4.20f,100},{4.15f,95},{4.11f,90},{4.05f,85},{4.00f,80},
-    {3.95f,75}, {3.90f,70},{3.85f,65},{3.80f,60},{3.75f,55},
-    {3.70f,50}, {3.65f,45},{3.60f,40},{3.55f,35},{3.50f,30},
-    {3.45f,25}, {3.40f,20},{3.30f,15},{3.20f,10},{3.10f,5},{3.00f,0}
-};
-#define LIPO_CURVE_LEN 21
+// ---- Behaviour -------------------------------------------------------------
+#define TX_TIMEOUT_MS   120000  // stop transmitting after this long; 0 = no limit
